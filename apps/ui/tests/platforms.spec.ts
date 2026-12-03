@@ -9,7 +9,7 @@ for (const platform of ['macos', 'linux'] as const) {
   test(`${platform} preview edits existing clips without invoking Windows services`, async ({ page }) => {
     const errors = await mockDesktop(page, { platform });
     await expect(page.getByText('Library & editor preview').first()).toBeVisible();
-    await expect(page.getByRole('button', { name: 'Start Recorder', exact: true })).toHaveCount(0);
+    await expect(page.getByRole('button', { name: 'Start Clipper', exact: true })).toHaveCount(0);
     await expect(page.getByRole('group', { name: 'Capture Mode' })).toHaveCount(0);
     await page.getByRole('button', { name: 'Open Overtime winner', exact: true }).click();
     await page.getByRole('button', { name: 'Mute Game audio', exact: true }).click();
@@ -22,7 +22,8 @@ for (const platform of ['macos', 'linux'] as const) {
     await expect(page.getByLabel('Clips folder', { exact: true })).toBeVisible();
     await expect(page.getByLabel('Capture mode', { exact: true })).toHaveCount(0);
     await page.getByLabel('Clips folder', { exact: true }).fill('/home/test/Videos/Encore');
-    await page.getByRole('button', { name: 'Save settings', exact: true }).click();
+    await page.getByLabel('Clips folder', { exact: true }).blur();
+    await expect(page.getByText('✓ Saved', { exact: true })).toBeVisible();
     await expect.poll(() => calls(page, 'save_config')).toHaveLength(1);
     for (const command of ['check_for_updates', 'get_recorder_status', 'start_recorder', 'list_audio_devices', 'list_audio_applications', 'list_capture_applications']) {
       expect(await calls(page, command), command).toHaveLength(0);
@@ -41,17 +42,19 @@ test('native macOS settings preserve application identifiers and Command shortcu
     captureApplications: [{ exe: 'com.example.game', title: 'My Mac Game' }],
     audioApplications: ['com.example.game', 'com.hnc.Discord'] });
   await page.getByRole('button', { name: 'Settings', exact: true }).click();
+  const clipPanel = page.locator('#settings-panel-clipping');
+  await clipPanel.getByRole('radio', { name: 'Applications', exact: true }).check();
+  await clipPanel.getByLabel('Chat application', { exact: true }).fill('com.hnc.Discord');
+  await page.getByRole('tab', { name: 'General', exact: true }).click();
   await page.getByRole('button', { name: 'Choose running application', exact: true }).click();
   await page.getByRole('button', { name: 'Add My Mac Game', exact: true }).click();
-  await page.getByLabel('Separate audio by', { exact: true }).selectOption('Applications');
-  await page.getByLabel('Chat application', { exact: true }).fill('com.hnc.Discord');
-  await expect(page.getByRole('button', { name: 'Save settings', exact: true })).toBeEnabled();
   await expect(page.getByLabel('Start recorder at login', { exact: true })).toBeVisible();
+  await page.getByRole('tab', { name: 'Clipping', exact: true }).click();
   await page.getByLabel('Save shortcut', { exact: true }).click();
   await page.keyboard.press('Meta+Shift+S');
   await expect(page.getByLabel('Save shortcut', { exact: true })).toContainText('Shift+Super+S');
-  await page.getByRole('button', { name: 'Save settings', exact: true }).click();
-  const saved = (await calls(page, 'save_config'))[0].args.cfg;
+  await expect(page.getByText('✓ Saved', { exact: true })).toBeVisible();
+  const saved = (await calls(page, 'save_config')).at(-1)!.args.cfg;
   expect(saved.games).toContain('com.example.game');
   expect(saved.chat_application).toBe('com.hnc.Discord');
   expect(saved.hotkey).toBe('Shift+Super+S');
@@ -64,15 +67,17 @@ test('Wayland uses the system window picker and explicit application audio', asy
     audioApplications: ['game', 'Discord'] });
   await expect(page.getByRole('group', { name: 'Capture Mode' }).getByRole('button', { name: 'Window', exact: true })).toHaveCount(0);
   await page.getByRole('button', { name: 'Settings', exact: true }).click();
-  await expect(page.getByRole('option', { name: 'Active Window (Follows Focus)', exact: true })).toBeDisabled();
+  const clipPanel = page.locator('#settings-panel-clipping');
+  await clipPanel.getByRole('radio', { name: 'Applications', exact: true }).check();
+  await clipPanel.getByLabel('Game audio application', { exact: true }).fill('game');
+  await clipPanel.getByLabel('Chat application', { exact: true }).fill('Discord');
+  await page.getByRole('tab', { name: 'General', exact: true }).click();
+  await expect(page.getByRole('radio', { name: 'Active window', exact: true })).toBeDisabled();
   await page.getByRole('button', { name: 'Choose recording window…', exact: true }).click();
   await expect.poll(() => calls(page, 'select_capture_source')).toHaveLength(1);
-  await page.getByLabel('Separate audio by', { exact: true }).selectOption('Applications');
-  await page.getByLabel('Game audio application', { exact: true }).fill('game');
-  await page.getByLabel('Chat application', { exact: true }).fill('Discord');
   await expect(page.getByRole('button', { name: 'Choose running application', exact: true })).toHaveCount(0);
-  await page.getByRole('button', { name: 'Save settings', exact: true }).click();
-  const saved = (await calls(page, 'save_config'))[0].args.cfg;
+  await expect(page.getByText('✓ Saved', { exact: true })).toBeVisible();
+  const saved = (await calls(page, 'save_config')).at(-1)!.args.cfg;
   expect(saved.game_application).toBe('game');
   expect(saved.chat_application).toBe('Discord');
   expect(saved.mode).toBe('GameDetection');
@@ -83,6 +88,7 @@ test('macOS settings manage every recorder permission in one place', async ({ pa
   const errors = await mockDesktop(page, { platform: 'macos', nativeRecording: true,
     permissions: { screen: 'not_determined', microphone: 'not_determined', input_monitoring: 'denied', adhoc_signature: true } });
   await page.getByRole('button', { name: 'Settings', exact: true }).click();
+  await page.getByRole('tab', { name: 'General', exact: true }).click();
   const section = page.getByRole('region', { name: 'Permissions', exact: true });
   await expect(section).toContainText('Encore Recorder');
   await expect(section).toContainText('ad-hoc signature');

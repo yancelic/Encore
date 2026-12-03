@@ -30,6 +30,12 @@ export const stopRecorder = (): Promise<void> =>
 export const triggerSaveClip = (): Promise<void> =>
   invoke<void>('trigger_save_clip');
 
+export const setScreenRecording = (enabled: boolean): Promise<void> =>
+  invoke<void>('set_screen_recording', { enabled });
+
+export const pauseScreenRecording = (paused: boolean): Promise<void> =>
+  invoke<void>('pause_screen_recording', { paused });
+
 export const listAudioDevices = (): Promise<AudioDeviceInfo[]> =>
   invoke<AudioDeviceInfo[]>('list_audio_devices');
 

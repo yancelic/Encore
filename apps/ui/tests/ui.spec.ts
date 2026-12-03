@@ -222,7 +222,7 @@ test('failed share displays an error without claiming clipboard success', async 
   await expect(page.getByRole('button', { name: 'Copied to Clipboard!', exact: true })).toHaveCount(0);
 });
 
-test('settings trap focus, record shortcuts, save changes and restore focus', async ({
+test('settings trap focus, record shortcuts, autosave changes and restore focus', async ({
   page,
 }, testInfo) => {
   await mockDesktop(page);
@@ -231,7 +231,7 @@ test('settings trap focus, record shortcuts, save changes and restore focus', as
   const dialog = page.getByRole('dialog');
   await expect(dialog).toBeVisible();
   await page.screenshot({ path: testInfo.outputPath('settings.png') });
-  await dialog.getByLabel('Frame rate', { exact: true }).selectOption('120');
+  await dialog.getByRole('radio', { name: '120 FPS', exact: true }).check();
   await dialog.getByLabel('Save shortcut', { exact: true }).click();
   await page.keyboard.press('Escape');
   await expect(dialog).toBeVisible();
@@ -240,22 +240,20 @@ test('settings trap focus, record shortcuts, save changes and restore focus', as
   await expect(
     dialog.getByLabel('Save shortcut', { exact: true }),
   ).toContainText('Ctrl+Shift+K');
-  await dialog
-    .getByRole('button', { name: 'Save settings', exact: true })
-    .focus();
-  await page.keyboard.press('Tab');
+  await expect(dialog.getByText('✓ Saved', { exact: true })).toBeVisible();
+  await expect(dialog).toBeVisible();
+  const saved = (await calls(page, 'save_config')).at(-1)!.args.cfg;
+  expect(saved.fps).toBe(120);
+  expect(saved.hotkey).toBe('Ctrl+Shift+K');
+  await dialog.getByRole('button', { name: 'Close settings', exact: true }).focus();
+  await page.keyboard.press('Shift+Tab');
   expect(
     await page.evaluate(() =>
       Boolean(document.activeElement?.closest('dialog')),
     ),
   ).toBe(true);
-  await dialog
-    .getByRole('button', { name: 'Save settings', exact: true })
-    .click();
+  await dialog.getByRole('button', { name: 'Close settings', exact: true }).click();
   await expect(dialog).not.toBeVisible();
-  const saved = (await calls(page, 'save_config'))[0].args.cfg;
-  expect(saved.fps).toBe(120);
-  expect(saved.hotkey).toBe('Ctrl+Shift+K');
   await expect(opener).toBeFocused();
   await opener.click();
   await page.keyboard.press('Escape');
@@ -266,22 +264,26 @@ test('audio routing keeps device choices and accepts a generic application name'
   await mockDesktop(page);
   await page.getByRole('button', { name: 'Settings', exact: true }).click();
   const dialog = page.getByRole('dialog');
-  await expect(dialog.getByText('Game and chat use the same playback device.', { exact: false })).toBeVisible();
-  await dialog.getByLabel('Game audio', { exact: true }).selectOption('Headphones');
-  await dialog.getByLabel('Separate audio by').selectOption('Applications');
-  await expect(dialog.getByLabel('Chat application')).toBeVisible();
-  await dialog.getByLabel('Chat application').fill('Some Chat App.exe');
-  await expect(dialog.getByText('Some Chat App.exe is not running.', { exact: false })).toBeVisible();
-  await dialog.getByLabel('Chat application').fill('Chat - voice channel');
-  await expect(dialog.getByRole('button', { name: 'Save settings', exact: true })).toBeDisabled();
-  await dialog.getByLabel('Chat application').fill('TeamSpeak.exe');
-  await dialog.getByLabel('Separate audio by').selectOption('Devices');
-  await expect(dialog.getByLabel('Game audio', { exact: true })).toHaveValue('Headphones');
-  await dialog.getByLabel('Separate audio by').selectOption('Applications');
-  await expect(dialog.getByLabel('Chat application')).toHaveValue('TeamSpeak.exe');
-  await dialog.getByRole('button', { name: 'Save settings', exact: true }).click();
-  await expect(dialog).not.toBeVisible();
-  const saved = (await calls(page, 'save_config'))[0].args.cfg;
+  const clipPanel = dialog.locator('#settings-panel-clipping');
+  await expect(clipPanel.getByText('Game and chat use the same playback device.', { exact: false })).toBeVisible();
+  await clipPanel.getByLabel('Game audio', { exact: true }).selectOption('Headphones');
+  await clipPanel.getByRole('radio', { name: 'Applications', exact: true }).check();
+  await expect(clipPanel.getByLabel('Chat application')).toBeVisible();
+  await clipPanel.getByLabel('Chat application').fill('Some Chat App.exe');
+  await expect(clipPanel.getByText('Some Chat App.exe is not running.', { exact: false })).toBeVisible();
+  await clipPanel.getByLabel('Chat application').fill('Chat - voice channel');
+  await expect(dialog.getByText('Fix audio settings to save', { exact: true })).toBeVisible();
+  await dialog.getByRole('tab', { name: 'General', exact: true }).click();
+  await dialog.getByRole('button', { name: 'Review audio settings', exact: true }).click();
+  await expect(dialog.getByRole('tab', { name: 'Clipping', exact: true })).toHaveAttribute('aria-selected', 'true');
+  await expect(dialog.getByRole('tab', { name: 'Clipping', exact: true })).toBeFocused();
+  await clipPanel.getByLabel('Chat application').fill('TeamSpeak.exe');
+  await clipPanel.getByRole('radio', { name: 'Audio devices', exact: true }).check();
+  await expect(clipPanel.getByLabel('Game audio', { exact: true })).toHaveValue('Headphones');
+  await clipPanel.getByRole('radio', { name: 'Applications', exact: true }).check();
+  await expect(clipPanel.getByLabel('Chat application')).toHaveValue('TeamSpeak.exe');
+  await expect(dialog.getByText('✓ Saved', { exact: true })).toBeVisible();
+  const saved = (await calls(page, 'save_config')).at(-1)!.args.cfg;
   expect(saved.audio_mode).toBe('Applications');
   expect(saved.chat_application).toBe('TeamSpeak.exe');
   expect(saved.audio_device).toBe('Headphones');
@@ -302,7 +304,7 @@ test('offline and first-run states still expose recorder controls', async ({
   };
   const initialSize = await size();
   await page
-    .getByRole('button', { name: 'Start Recorder', exact: true })
+    .getByRole('button', { name: 'Start Clipper', exact: true })
     .click();
   await expect(toggle).toHaveText('Starting...');
   expect(await size()).toEqual(initialSize);
@@ -324,12 +326,12 @@ test('offline and first-run states still expose recorder controls', async ({
     await page.screenshot({ path: testInfo.outputPath(`recorder-ready-${theme}.png`) });
   }
   await page
-    .getByRole('button', { name: 'Stop background recorder', exact: true })
+    .getByRole('button', { name: 'Stop Clipper', exact: true })
     .click();
   await expect(toggle).toHaveText('Stopping...');
   expect(await size()).toEqual(initialSize);
   await expect(
-    page.getByRole('button', { name: 'Start Recorder', exact: true }),
+    page.getByRole('button', { name: 'Start Clipper', exact: true }),
   ).toBeVisible();
   expect(await size()).toEqual(initialSize);
 });
@@ -362,7 +364,7 @@ for (const size of [
     await page.getByRole('button', { name: 'Settings', exact: true }).click();
     await expect(page.getByRole('dialog')).toBeVisible();
     await expect(
-      page.getByRole('button', { name: 'Save settings', exact: true }),
+      page.getByRole('tab', { name: 'Clipping', exact: true }),
     ).toBeInViewport();
     await page.screenshot({ path: testInfo.outputPath('settings-size.png') });
   });

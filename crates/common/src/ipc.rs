@@ -20,9 +20,37 @@ pub enum RecorderState {
     Saving,
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ScreenRecordingState {
+    #[default]
+    Idle,
+    Starting,
+    Recording,
+    Paused,
+    Saving,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct ScreenRecordingStatus {
+    pub state: ScreenRecordingState,
+    pub target: Option<String>,
+    pub capture_method: Option<String>,
+    pub last_file: Option<String>,
+    pub error: Option<String>,
+    pub audio_warnings: [Option<String>; 3],
+    #[serde(default)]
+    pub audio_peaks: [u16; 3],
+    #[serde(default)]
+    pub elapsed_ms: u64,
+    pub shortcut_error: Option<String>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RecorderStatus {
     pub state: RecorderState,
+    /// None for recorders that cannot stop replay capture independently.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub clipper_enabled: Option<bool>,
     pub target: Option<String>,
     pub mode: CaptureMode,
     pub fps: u32,
@@ -34,6 +62,8 @@ pub struct RecorderStatus {
     /// Game / Chat / Microphone routing problems, independent of recording errors.
     #[serde(default)]
     pub audio_warnings: [Option<String>; 3],
+    #[serde(default)]
+    pub screen_recording: ScreenRecordingStatus,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -42,6 +72,14 @@ pub enum IpcRequest {
     ListAudioDevices,
     ReloadConfig,
     SaveClip,
+    #[cfg(windows)]
+    StartScreenRecording,
+    #[cfg(windows)]
+    SetClipperEnabled(bool),
+    #[cfg(windows)]
+    StopScreenRecording,
+    #[cfg(windows)]
+    PauseScreenRecording(bool),
     SetTrayVisible(bool),
     Shutdown,
     #[cfg(unix)]

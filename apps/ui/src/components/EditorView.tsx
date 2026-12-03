@@ -996,7 +996,7 @@ export function EditorView({
 
           {/* Audio Tracks with Waveforms, Per-Track Volume & Mute */}
           {visibleTracks.map((idx) => {
-            const meta = TRACK_META[idx];
+            const meta = trackCount === 1 ? { ...TRACK_META[0], label: 'Audio', icon: Volume2 } : TRACK_META[idx];
             const Icon = meta.icon;
             const isMuted = Boolean(mutedTracks[idx]);
             const trackVol = trackVolumes[idx] ?? 1;

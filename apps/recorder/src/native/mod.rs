@@ -332,6 +332,8 @@ fn run() -> Result<(), String> {
         last_clip: None,
         error: None,
         audio_warnings: Default::default(),
+        clipper_enabled: None,
+        screen_recording: Default::default(),
     }));
     let server = Arc::new(ipc::LocalServer::bind(ipc::PIPE_NAME)?);
     eprintln!("Encore recorder: initializing native runtime at {}", runtime.display());

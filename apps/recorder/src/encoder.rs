@@ -1,7 +1,6 @@
 //! Continuous Media Foundation encoding of GPU video and PCM audio into a bounded RAM replay.
 use crate::packet_sink::PacketSink;
 use encore_encode::{RingBuffer, Snapshot};
-#[cfg(test)]
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -9,13 +8,13 @@ use std::time::Duration;
 use windows::core::Interface;
 use windows::Graphics::DirectX::Direct3D11::IDirect3DDevice;
 use windows::Win32::Graphics::Direct3D::{
-    D3D_DRIVER_TYPE_HARDWARE, D3D_FEATURE_LEVEL, D3D_FEATURE_LEVEL_11_0, D3D_FEATURE_LEVEL_11_1,
+    D3D_DRIVER_TYPE_HARDWARE, D3D_DRIVER_TYPE_UNKNOWN, D3D_FEATURE_LEVEL, D3D_FEATURE_LEVEL_11_0, D3D_FEATURE_LEVEL_11_1,
 };
 use windows::Win32::Graphics::Direct3D11::{
     D3D11CreateDevice, ID3D11Device, ID3D11DeviceContext, ID3D11Multithread, ID3D11Texture2D,
     D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_CREATE_DEVICE_VIDEO_SUPPORT, D3D11_SDK_VERSION,
 };
-use windows::Win32::Graphics::Dxgi::IDXGIDevice;
+use windows::Win32::Graphics::Dxgi::{IDXGIAdapter, IDXGIDevice};
 use windows::Win32::Media::MediaFoundation::{
     eAVEncH264VProfile_Main, IMF2DBuffer, IMFDXGIDeviceManager, IMFSinkWriter, MFAudioFormat_AAC, MFAudioFormat_PCM,
     MFCreateAttributes, MFCreateDXGIDeviceManager, MFCreateDXGISurfaceBuffer, MFCreateMediaType, MFCreateMemoryBuffer,
@@ -28,7 +27,6 @@ use windows::Win32::Media::MediaFoundation::{
 };
 use windows::Win32::System::Com::{CoInitializeEx, COINIT_MULTITHREADED};
 use windows::Win32::System::WinRT::Direct3D11::CreateDirect3D11DeviceFromDXGIDevice;
-#[cfg(test)]
 use windows::{
     core::{HSTRING, PCWSTR},
     Win32::Media::MediaFoundation::MFCreateSinkWriterFromURL,
@@ -73,6 +71,10 @@ unsafe impl Sync for MfGpu {}
 
 impl MfGpu {
     pub fn new() -> Result<Self, Err> {
+        Self::on_adapter(None)
+    }
+
+    pub(crate) fn on_adapter(adapter: Option<&IDXGIAdapter>) -> Result<Self, Err> {
         ensure_com_mta();
         unsafe {
             MFStartup(MF_VERSION, MFSTARTUP_NOSOCKET)?;
@@ -81,8 +83,8 @@ impl MfGpu {
             let mut ctx = None;
             let mut level = D3D_FEATURE_LEVEL::default();
             D3D11CreateDevice(
-                None,
-                D3D_DRIVER_TYPE_HARDWARE,
+                adapter,
+                if adapter.is_some() { D3D_DRIVER_TYPE_UNKNOWN } else { D3D_DRIVER_TYPE_HARDWARE },
                 Default::default(),
                 D3D11_CREATE_DEVICE_BGRA_SUPPORT | D3D11_CREATE_DEVICE_VIDEO_SUPPORT,
                 Some(&levels),
@@ -129,7 +131,6 @@ pub struct SampleWriter {
 unsafe impl Send for SampleWriter {}
 
 impl SampleWriter {
-    #[cfg(test)]
     pub fn open(
         gpu: &MfGpu,
         path: &Path,
@@ -249,7 +250,6 @@ impl SampleWriter {
         }
     }
 
-    #[cfg(test)]
     pub fn finalize(self) -> Result<(), Err> {
         ensure_com_mta();
         unsafe {
@@ -298,11 +298,8 @@ impl ReplayEncoder {
         Ok(Self { encoder, sink, replay })
     }
 
-    pub fn write_video(&self, tex: &ID3D11Texture2D, pts: i64, duration: i64) -> Result<(), Err> {
-        self.encoder.write_video(tex, pts, duration)
-    }
-    pub fn write_audio(&self, track: usize, pcm: &[u8], pts: i64, duration: i64) -> Result<(), Err> {
-        self.encoder.write_audio(track, pcm, pts, duration)
+    pub fn samples(&self) -> &SampleWriter {
+        &self.encoder
     }
     pub fn snapshot(&self, duration: Duration) -> Result<ReplaySnapshot, Err> {
         let formats = self.sink.formats()?;
@@ -352,10 +349,10 @@ mod tests {
         for frame in 0..120 {
             let pts = ticks_100ns(frame, 60);
             let duration = ticks_100ns(frame + 1, 60) - pts;
-            encoder.write_video(&texture, pts, duration).unwrap();
+            encoder.samples().write_video(&texture, pts, duration).unwrap();
             let pcm = vec![0; 800 * 4];
             for track in 0..3 {
-                encoder.write_audio(track, &pcm, pts, duration).unwrap();
+                encoder.samples().write_audio(track, &pcm, pts, duration).unwrap();
             }
         }
         encoder.finish().unwrap();

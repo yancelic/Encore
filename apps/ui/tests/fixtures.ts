@@ -64,7 +64,7 @@ export async function mockDesktop(
   options: { platform?: 'windows' | 'macos' | 'linux'; updates?: boolean; nativeRecording?: boolean; wayland?: boolean; audioApplications?: string[]; empty?: boolean; offline?: boolean; update?: string; updateCheckError?: boolean; updateInstallError?: boolean;
     captureApplications?: { exe: string; title: string }[]; captureApplicationsError?: boolean; pickedGame?: string | null;
     shareError?: boolean; shareDelay?: number; recorderDelay?: number; permissions?: Record<string, unknown>;
-    audioTracks?: string[]; captureDelay?: number } = {},
+    audioTracks?: string[]; captureDelay?: number; recordingStartDelay?: number; config?: Partial<Config> } = {},
 ) {
   const errors: string[] = [];
   page.on('pageerror', (error) => errors.push(error.message));
@@ -244,6 +244,33 @@ export async function mockDesktop(
               if (options.recorderDelay) await new Promise(resolve => setTimeout(resolve, options.recorderDelay));
               status = null;
               return;
+            case 'set_screen_recording': {
+              // Starting a screen recording can launch a stopped recorder.
+              status ??= { state: 'Idle', clipper_enabled: false, target: null, ...cfg, last_clip: null, error: null };
+              status = {
+                ...status,
+                screen_recording: {
+                  state: args.enabled ? (options.recordingStartDelay ? 'Starting' : 'Recording') : 'Saving',
+                  last_file: null, error: null, audio_warnings: [],
+                },
+              };
+              if (args.enabled && options.recordingStartDelay) setTimeout(() => {
+                if (!status?.screen_recording || status.screen_recording.state !== 'Starting') return;
+                status = { ...status, screen_recording: { ...status.screen_recording, state: 'Recording', audio_peaks: [16384, 0, 0] } };
+              }, options.recordingStartDelay);
+              if (!args.enabled) setTimeout(() => {
+                if (!status?.screen_recording) return;
+                const record = { ...initialClips[0], id: 'screen', title: 'Screen Recording', path: '/fixtures/screen.mp4' };
+                records = [record, ...records];
+                status = { ...status, screen_recording: { ...status.screen_recording, state: 'Idle', last_file: record.path } };
+              }, 500);
+              return;
+            }
+            case 'pause_screen_recording':
+              if (status?.screen_recording) {
+                status = { ...status, screen_recording: { ...status.screen_recording, state: args.paused ? 'Paused' : 'Recording' } };
+              }
+              return;
             case 'trigger_save_clip':
               if (status) {
                 status = { ...status, state: 'Saving' };
@@ -283,7 +310,7 @@ export async function mockDesktop(
         },
       };
     },
-    { initialClips: clips, initialConfig: config, options },
+    { initialClips: clips, initialConfig: { ...config, ...options.config }, options },
   );
   await page.goto('/');
   return errors;

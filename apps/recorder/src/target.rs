@@ -116,6 +116,15 @@ fn desired(cfg: &Config, preferred: Option<Target>) -> Option<CaptureSelection> 
     }
 }
 
+pub(crate) fn recording_target(cfg: &Config) -> Result<(CaptureTarget, String), &'static str> {
+    let selected = desired(cfg, None).filter(|target| !target.minimized).ok_or(match cfg.mode {
+        CaptureMode::GameDetection => "Open a game from your Games list and keep its window visible before recording",
+        CaptureMode::ScreenCapture => "Could not find the primary display",
+    })?;
+    let name = if selected.game_window.is_some() { pretty_game_name(&selected.name) } else { selected.name };
+    Ok((selected.target, name))
+}
+
 fn start_session(
     selected: &CaptureSelection,
     cfg: &Config,
@@ -146,7 +155,8 @@ pub fn supervise(
             if reloaded {
                 preferred = None;
             }
-            let selected = desired(&cfg_snap, preferred);
+            let enabled = status.lock().unwrap().clipper_enabled.unwrap_or(true);
+            let selected = if enabled { desired(&cfg_snap, preferred) } else { None };
             preferred = selected.as_ref().and_then(|w| w.game_window);
             // Keep the minimized game selected, but stop capture until restoration.
             // The new session starts a fresh replay history.
@@ -171,7 +181,7 @@ pub fn supervise(
                         let mut st = status.lock().unwrap();
                         st.state = RecorderState::Recording;
                         st.target = Some(name.clone());
-                        st.error = hotkey_error.lock().unwrap().clone();
+                        st.error = if enabled { hotkey_error.lock().unwrap().clone() } else { None };
                     }
                     on_status_change();
                     match start_session(selected, &cfg_snap, save.clone(), status.clone()) {
@@ -199,7 +209,7 @@ pub fn supervise(
             }
             if want.is_some() {
                 announced_wait = false;
-            } else if !announced_wait && cfg_snap.mode == CaptureMode::GameDetection {
+            } else if enabled && !announced_wait && cfg_snap.mode == CaptureMode::GameDetection {
                 println!("Waiting for a game window (minimized games are paused)...");
                 announced_wait = true;
             }
@@ -219,6 +229,12 @@ pub fn supervise(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn games_recording_never_falls_back_to_the_desktop() {
+        let cfg = Config { mode: CaptureMode::GameDetection, games: vec![], ..Config::default() };
+        assert!(recording_target(&cfg).is_err());
+    }
 
     #[test]
     fn screen_selection_uses_primary_monitor_instead_of_the_foreground_window() {

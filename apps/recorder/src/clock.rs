@@ -28,7 +28,11 @@ pub fn qpc_100ns() -> i64 {
     unsafe {
         let _ = QueryPerformanceCounter(&mut cnt);
     }
-    ((cnt as i128 * 10_000_000) / qpc_freq() as i128) as i64
+    qpc_ticks_to_100ns(cnt)
+}
+
+pub(crate) fn qpc_ticks_to_100ns(ticks: i64) -> i64 {
+    ((ticks as i128 * 10_000_000) / qpc_freq() as i128) as i64
 }
 
 /// Sub-millisecond Windows waitable timer (falls back to `thread::sleep` if unavailable).
