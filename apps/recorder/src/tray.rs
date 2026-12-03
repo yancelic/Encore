@@ -4,6 +4,7 @@ use std::os::windows::process::CommandExt;
 use std::process::{Command, Stdio};
 
 use encore_common::ipc;
+use encore_common::ipc::ScreenRecordingState;
 use encore_common::tray_icon::{render_tray_bgra_premul, TrayBadge, ICON_DIM};
 use windows::Win32::Foundation::{HWND, LPARAM, POINT, WPARAM};
 use windows::Win32::Graphics::Gdi::{CreateBitmap, DeleteObject, HBITMAP};
@@ -26,6 +27,7 @@ pub const CMD_SAVE_CLIP: usize = 1002;
 pub const CMD_OPEN_UI: usize = 1003;
 pub const CMD_OPEN_FOLDER: usize = 1004;
 pub const CMD_QUIT: usize = 1005;
+pub const CMD_TOGGLE_RECORDING: usize = 1006;
 
 fn encode_tip(text: &str) -> [u16; 128] {
     let mut tip = [0u16; 128];
@@ -202,7 +204,7 @@ impl TrayIcon {
         }
     }
 
-    pub fn handle_callback(&self, lparam: LPARAM, status_line: &str, hotkey: &str) -> Option<usize> {
+    pub fn handle_callback(&self, lparam: LPARAM, status_line: &str, hotkey: &str, screen: ScreenRecordingState, clipper_enabled: bool, recording_key: &str) -> Option<usize> {
         let msg = (lparam.0 as u32) & 0xffff;
         if msg == WM_LBUTTONDBLCLK {
             return Some(CMD_OPEN_UI);
@@ -216,7 +218,13 @@ impl TrayIcon {
             let save_h = HSTRING::from(format!("Save Clip ({hotkey})"));
             let _ = AppendMenuW(menu, MF_STRING | MF_GRAYED, CMD_STATUS, PCWSTR(status_h.as_ptr()));
             let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
-            let _ = AppendMenuW(menu, MF_STRING, CMD_SAVE_CLIP, PCWSTR(save_h.as_ptr()));
+            if clipper_enabled {
+                let _ = AppendMenuW(menu, MF_STRING, CMD_SAVE_CLIP, PCWSTR(save_h.as_ptr()));
+            }
+            let recording = if screen == ScreenRecordingState::Idle { "Start Recording" } else { "Stop Recording" };
+            let shortcut = HSTRING::from(format!("{recording} ({recording_key})"));
+            let flags = if screen == ScreenRecordingState::Saving { MF_STRING | MF_GRAYED } else { MF_STRING };
+            let _ = AppendMenuW(menu, flags, CMD_TOGGLE_RECORDING, PCWSTR(shortcut.as_ptr()));
             let _ = AppendMenuW(menu, MF_STRING, CMD_OPEN_UI, w!("Open Encore"));
             let _ = AppendMenuW(menu, MF_STRING, CMD_OPEN_FOLDER, w!("Open Clips Folder"));
             let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());

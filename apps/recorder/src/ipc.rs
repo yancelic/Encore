@@ -2,13 +2,15 @@
 use std::fs::File;
 use std::io::{BufRead, BufReader, Write};
 use std::os::windows::io::FromRawHandle;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
 use std::sync::mpsc::{self, SyncSender};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use crate::audio;
+use crate::screen_recording::ScreenRecorder;
 
 use encore_common::ipc::{IpcRequest, IpcResponse, RecorderStatus, PIPE_NAME};
+use encore_common::Config;
 use windows::Win32::Foundation::{ERROR_PIPE_CONNECTED, HANDLE, HWND, INVALID_HANDLE_VALUE, LPARAM, WPARAM};
 use windows::Win32::Storage::FileSystem::{FlushFileBuffers, PIPE_ACCESS_DUPLEX};
 use windows::Win32::System::Pipes::{
@@ -22,13 +24,47 @@ pub const WM_IPC_SAVE: u32 = WM_APP + 10;
 pub const WM_IPC_RELOAD: u32 = WM_APP + 11;
 pub const WM_IPC_QUIT: u32 = WM_APP + 12;
 pub const WM_IPC_SET_TRAY: u32 = WM_APP + 13;
+pub const WM_IPC_SET_CLIPPER: u32 = WM_APP + 14;
 
-/// Channel passed via `WM_IPC_RELOAD` so the main message loop replies synchronously after re-registering hotkey.
-pub type ReloadAck = Mutex<Option<SyncSender<Result<(), String>>>>;
+/// Acknowledgement from the message loop that owns the global hotkey.
+type ControlReply = SyncSender<Result<(), String>>;
+pub type ControlAck = Mutex<Option<(isize, ControlReply)>>;
 
 pub struct IpcShared {
     pub status: Arc<Mutex<RecorderStatus>>,
-    pub reload_ack: ReloadAck,
+    pub control_ack: ControlAck,
+    pub config: Arc<Mutex<Config>>,
+    pub screen: Mutex<ScreenRecorder>,
+}
+
+fn window_control(hwnd: isize, message: u32, parameter: usize, ack: &ControlAck) -> IpcResponse {
+    if hwnd == 0 { return IpcResponse::Ok; }
+    static NEXT_REQUEST: AtomicIsize = AtomicIsize::new(1);
+    let request = NEXT_REQUEST.fetch_add(1, Ordering::Relaxed);
+    let (tx, rx) = mpsc::sync_channel(1);
+    *ack.lock().unwrap() = Some((request, tx));
+    let posted = unsafe { PostMessageW(Some(HWND(hwnd as *mut _)), message, WPARAM(parameter), LPARAM(request)) };
+    if let Err(error) = posted {
+        ack.lock().unwrap().take();
+        return IpcResponse::Err(format!("Could not reach the recorder controls: {error}"));
+    }
+    match rx.recv_timeout(std::time::Duration::from_secs(3)) {
+        Ok(Ok(())) => IpcResponse::Ok,
+        Ok(Err(error)) => IpcResponse::Err(error),
+        Err(_) => {
+            take_window_reply(ack, LPARAM(request));
+            IpcResponse::Err("Recorder control timed out".into())
+        }
+    }
+}
+
+pub fn take_window_reply(ack: &ControlAck, request: LPARAM) -> Option<ControlReply> {
+    let mut ack = ack.lock().unwrap();
+    if ack.as_ref().is_some_and(|(id, _)| *id == request.0) {
+        ack.take().map(|(_, reply)| reply)
+    } else {
+        None
+    }
 }
 
 fn serve_pipe(pipe_name: &str, hwnd_raw: isize, shared: &IpcShared, stop: &AtomicBool) {
@@ -75,32 +111,44 @@ fn serve_pipe(pipe_name: &str, hwnd_raw: isize, shared: &IpcShared, stop: &Atomi
             let mut line = String::new();
             if reader.read_line(&mut line).is_ok() && !line.trim().is_empty() {
                 let resp = match serde_json::from_str::<IpcRequest>(line.trim()) {
-                    Ok(IpcRequest::GetStatus) => IpcResponse::Status(shared.status.lock().unwrap().clone()),
+                    Ok(IpcRequest::GetStatus) => IpcResponse::Status(shared.screen.lock().unwrap().status_snapshot()),
                     Ok(IpcRequest::ListAudioDevices) => IpcResponse::AudioDevices(audio::list_devices()),
                     Ok(IpcRequest::SaveClip) => {
-                        if hwnd_raw != 0 {
-                            unsafe {
-                                let _ = PostMessageW(Some(HWND(hwnd_raw as *mut _)), WM_IPC_SAVE, WPARAM(0), LPARAM(0));
-                            }
-                        }
-                        IpcResponse::Ok
-                    }
-                    Ok(IpcRequest::ReloadConfig) => {
-                        if hwnd_raw != 0 {
-                            let (tx, rx) = mpsc::sync_channel(1);
-                            *shared.reload_ack.lock().unwrap() = Some(tx);
-                            unsafe {
-                                let _ = PostMessageW(Some(HWND(hwnd_raw as *mut _)), WM_IPC_RELOAD, WPARAM(0), LPARAM(0));
-                            }
-                            match rx.recv_timeout(std::time::Duration::from_secs(3)) {
-                                Ok(Ok(())) => IpcResponse::Ok,
-                                Ok(Err(e)) => IpcResponse::Err(e),
-                                Err(_) => IpcResponse::Err("reload timed out".into()),
-                            }
+                        let enabled = shared.status.lock().unwrap().clipper_enabled.unwrap_or(true);
+                        if !enabled {
+                            IpcResponse::Err("Start the clipper before saving a replay".into())
                         } else {
+                            if hwnd_raw != 0 {
+                                unsafe {
+                                    let _ = PostMessageW(Some(HWND(hwnd_raw as *mut _)), WM_IPC_SAVE, WPARAM(0), LPARAM(0));
+                                }
+                            }
                             IpcResponse::Ok
                         }
                     }
+                    Ok(IpcRequest::StartScreenRecording) => {
+                        let config = shared.config.lock().unwrap().clone();
+                        let mut screen = shared.screen.lock().unwrap();
+                        if stop.load(Ordering::Relaxed) {
+                            IpcResponse::Err("Encore is shutting down".into())
+                        } else {
+                            match screen.start(&config) {
+                                Ok(()) => IpcResponse::Ok,
+                                Err(error) => IpcResponse::Err(error),
+                            }
+                        }
+                    }
+                    Ok(IpcRequest::StopScreenRecording) => {
+                        shared.screen.lock().unwrap().stop();
+                        IpcResponse::Ok
+                    }
+                    Ok(IpcRequest::PauseScreenRecording(paused)) => match shared.screen.lock().unwrap().pause(paused) {
+                        Ok(()) => IpcResponse::Ok,
+                        Err(error) => IpcResponse::Err(error),
+                    },
+                    Ok(IpcRequest::ReloadConfig) => window_control(hwnd_raw, WM_IPC_RELOAD, 0, &shared.control_ack),
+                    Ok(IpcRequest::SetClipperEnabled(enabled)) =>
+                        window_control(hwnd_raw, WM_IPC_SET_CLIPPER, usize::from(enabled), &shared.control_ack),
                     Ok(IpcRequest::SetTrayVisible(visible)) => {
                         if hwnd_raw != 0 {
                             unsafe {
@@ -156,8 +204,7 @@ mod tests {
     #[test]
     fn named_pipe_serves_consecutive_requests_without_disconnecting_new_clients() {
         let pipe = format!(r"\\.\pipe\EncoreTestPipe_{}", std::process::id());
-        let shared = Arc::new(IpcShared {
-            status: Arc::new(Mutex::new(RecorderStatus {
+        let status = Arc::new(Mutex::new(RecorderStatus {
                 state: RecorderState::Idle,
                 target: None,
                 mode: CaptureMode::GameDetection,
@@ -168,8 +215,15 @@ mod tests {
                 last_clip: None,
                 error: None,
                 audio_warnings: Default::default(),
-            })),
-            reload_ack: Mutex::new(None),
+                clipper_enabled: None,
+                screen_recording: Default::default(),
+        }));
+        let screen = crate::screen_recording::ScreenSession::new(status.clone(), Arc::new(|| {}));
+        let shared = Arc::new(IpcShared {
+            status,
+            control_ack: Mutex::new(None),
+            config: Arc::new(Mutex::new(Config::default())),
+            screen: Mutex::new(ScreenRecorder::new(screen)),
         });
         let stop = Arc::new(AtomicBool::new(false));
         let p_srv = pipe.clone();

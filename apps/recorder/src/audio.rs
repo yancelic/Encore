@@ -2,11 +2,11 @@
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{SyncSender, TrySendError};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use wasapi::{AudioClient, Device, DeviceEnumerator, Direction, SampleType, StreamMode, WaveFormat};
-use encore_common::{ipc::RecorderStatus, processes};
+use encore_common::processes;
 
 use crate::clock;
 
@@ -27,14 +27,6 @@ pub enum AudioSource {
     Application(String),
 }
 
-pub fn warning(status: &Mutex<RecorderStatus>, track: usize, message: Option<String>) {
-    let mut status = status.lock().unwrap();
-    if status.audio_warnings[track] != message {
-        if let Some(ref message) = message { eprintln!("audio: {message}"); }
-        status.audio_warnings[track] = message;
-    }
-}
-
 /// Raw captured PCM chunk tagged with the QPC timestamp (100-ns units) of its first sample.
 #[derive(Debug, Clone)]
 pub struct AudioChunk {
@@ -46,13 +38,15 @@ fn find_device(en: &DeviceEnumerator, dir: Direction, want: Option<&str>) -> Res
     match want {
         Some(w) if !w.eq_ignore_ascii_case("default") && !w.is_empty() => {
             let coll = en.get_device_collection(dir)?;
+            let wanted = w.to_lowercase();
+            let mut partial_match = None;
             for i in 0..coll.get_nbr_devices()? {
                 let d = coll.get_device_at_index(i)?;
-                if d.get_friendlyname()?.to_lowercase().contains(&w.to_lowercase()) {
-                    return Ok(d);
-                }
+                let name = d.get_friendlyname()?.to_lowercase();
+                if name == wanted { return Ok(d); }
+                if partial_match.is_none() && name.contains(&wanted) { partial_match = Some(d); }
             }
-            Err(format!("no {:?} device matches '{w}'", dir).into())
+            partial_match.ok_or_else(|| format!("no {:?} device matches '{w}'", dir).into())
         }
         _ => Ok(en.get_default_device(dir)?),
     }
@@ -85,23 +79,39 @@ pub fn run(
         AudioSourceKind::Loopback => Direction::Render,
         AudioSourceKind::Capture => Direction::Capture,
     };
-    let device = find_device(&en, enum_dir, want.as_deref())?;
-    println!("audio [{label}]: {}", device.get_friendlyname()?);
+    let follows_default = want.as_deref().is_none_or(|name| name.is_empty() || name.eq_ignore_ascii_case("default"));
+    while !stop.load(Ordering::Relaxed) {
+        let device = find_device(&en, enum_dir, want.as_deref())?;
+        let id = device.get_id()?;
+        eprintln!("Audio [{label}] connected to {}", device.get_friendlyname()?);
 
-    let mut client = device.get_iaudioclient()?;
-    let mut channels = 2usize;
-    let fmt_stereo = WaveFormat::new(16, 16, SampleType::Int, SAMPLE_RATE as usize, 2, None);
-    let mode = StreamMode::EventsShared { autoconvert: true, buffer_duration_hns: BUFFER_DURATION_HNS };
-    if client.initialize_client(&fmt_stereo, Direction::Capture, mode, None).is_err() {
-        // Some microphones only accept mono even in shared mode; retry 1-ch and upmix.
-        client = device.get_iaudioclient()?;
-        let fmt_mono = WaveFormat::new(16, 16, SampleType::Int, SAMPLE_RATE as usize, 1, None);
-        let mode2 = StreamMode::EventsShared { autoconvert: true, buffer_duration_hns: BUFFER_DURATION_HNS };
-        client.initialize_client(&fmt_mono, Direction::Capture, mode2, None)?;
-        channels = 1;
+        let mut client = device.get_iaudioclient()?;
+        let mut channels = 2usize;
+        let fmt_stereo = WaveFormat::new(16, 16, SampleType::Int, SAMPLE_RATE as usize, 2, None);
+        let mode = StreamMode::EventsShared { autoconvert: true, buffer_duration_hns: BUFFER_DURATION_HNS };
+        if client.initialize_client(&fmt_stereo, Direction::Capture, mode, None).is_err() {
+            // Some microphones only accept mono even in shared mode; retry 1-ch and upmix.
+            client = device.get_iaudioclient()?;
+            let fmt_mono = WaveFormat::new(16, 16, SampleType::Int, SAMPLE_RATE as usize, 1, None);
+            let mode2 = StreamMode::EventsShared { autoconvert: true, buffer_duration_hns: BUFFER_DURATION_HNS };
+            client.initialize_client(&fmt_mono, Direction::Capture, mode2, None)?;
+            channels = 1;
+        }
+
+        let mut check_at = Instant::now() + Duration::from_secs(1);
+        let default_changed = || en.get_default_device(enum_dir).and_then(|device| device.get_id()).is_ok_and(|other| other != id);
+        let result = capture_stream(&client, channels, &tx, &stop, || {
+            if !follows_default || Instant::now() < check_at { return false; }
+            check_at = Instant::now() + Duration::from_secs(1);
+            default_changed()
+        });
+        match result {
+            Ok(true) => continue,
+            Err(_) if follows_default && default_changed() => continue,
+            result => return result.map(|_| ()),
+        }
     }
-
-    capture_stream(&client, channels, &tx, &stop, || false).map(|_| ())
+    Ok(())
 }
 
 /// One bounded capture queue per track. If the encoder stalls, discard packets
@@ -148,14 +158,14 @@ fn capture_stream(
 /// participate. Do not broaden to whole-device recording on failures.
 pub fn run_application(
     source: AudioSource, track: usize, tx: SyncSender<AudioChunk>, stop: Arc<AtomicBool>,
-    status: Arc<Mutex<RecorderStatus>>,
+    warning: impl Fn(Option<String>),
 ) {
     if !processes::application_loopback_supported() {
-        warning(&status, track, Some("Application audio requires Windows build 20348 or later. Select Devices to route audio manually.".into()));
+        warning(Some("Application audio requires Windows build 20348 or later. Select Devices to route audio manually.".into()));
         return;
     }
     if let Err(error) = wasapi::initialize_mta().ok() {
-        warning(&status, track, Some(format!("Application audio could not initialize: {error}")));
+        warning(Some(format!("Application audio could not initialize: {error}")));
         return;
     }
     let mut preferred = None;
@@ -167,7 +177,7 @@ pub fn run_application(
         };
         let Some(pid) = pid else {
             if let AudioSource::Application(exe) = &source {
-                warning(&status, track, Some(format!("{exe} is not running. Chat audio will reconnect when it opens.")));
+                warning(Some(format!("{exe} is not running. Chat audio will reconnect when it opens.")));
             }
             wait_retry(&stop);
             continue;
@@ -175,7 +185,7 @@ pub fn run_application(
         preferred = Some(pid);
         let result = (|| -> Result<bool, Box<dyn std::error::Error>> {
             let client = application_client(pid)?;
-            warning(&status, track, None);
+            warning(None);
             let mut check_at = Instant::now() + Duration::from_secs(1);
             capture_stream(&client, 2, &tx, &stop, || {
                 let AudioSource::Application(exe) = &source else { return false };
@@ -186,7 +196,7 @@ pub fn run_application(
         })();
         if matches!(result, Ok(false)) { break; }
         if let Err(error) = result {
-            warning(&status, track, Some(format!("{} application audio is unavailable; retrying. Select Devices if this persists. ({error})", if track == 0 { "Game" } else { "Chat" })));
+            warning(Some(format!("{} application audio is unavailable; retrying. Select Devices if this persists. ({error})", if track == 0 { "Game" } else { "Chat" })));
             wait_retry(&stop);
         }
     }
@@ -208,6 +218,32 @@ fn application_client(pid: u32) -> Result<AudioClient, Box<dyn std::error::Error
 }
 
 pub use encore_common::ipc::list_audio_devices as list_devices;
+
+fn is_sonar_system_output(name: &str, chat_device: Option<&str>) -> bool {
+    if chat_device.is_some_and(|chat| name.eq_ignore_ascii_case(chat)) { return false; }
+    let name = name.to_ascii_lowercase();
+    let Some(channel) = name.strip_prefix("steelseries sonar - ") else { return false; };
+    let channel = channel.split_once(" (").map_or(channel, |(label, _)| label);
+    matches!(channel, "gaming" | "game" | "media" | "aux" | "auxiliary")
+}
+
+/// Resolve the selected Sonar playback group without including its chat bus or hardware mix.
+pub fn sonar_system_outputs(chat_device: Option<&str>) -> Vec<String> {
+    use encore_common::ipc::AudioDeviceKind::Output;
+    let outputs: Vec<_> = list_devices().into_iter().filter(|device| device.kind == Output).collect();
+    let chat_output = chat_device.filter(|name| !name.is_empty() && !name.eq_ignore_ascii_case("off")).and_then(|name| {
+        if name.eq_ignore_ascii_case("default") {
+            outputs.iter().find(|device| device.is_default)
+        } else {
+            let partial = name.to_lowercase();
+            outputs.iter().find(|device| device.name.eq_ignore_ascii_case(name))
+                .or_else(|| outputs.iter().find(|device| device.name.to_lowercase().contains(&partial)))
+        }
+    });
+    let chat_name = chat_output.map(|device| device.name.as_str());
+    outputs.iter().filter(|device| is_sonar_system_output(&device.name, chat_name))
+        .map(|device| device.name.clone()).collect()
+}
 
 /// Diagnostic: probe every output (loopback) and input (mic) device for 4s and report bytes received.
 pub fn diag() {
@@ -308,17 +344,22 @@ impl AudioTimeline {
             }
         }
 
+        self.advance_to(win_end);
+        out
+    }
+
+    /// Discard old audio when the capture clock skips forward.
+    pub fn advance_to(&mut self, sample: i64) {
+        self.cursor_samples = self.cursor_samples.max(sample);
         while let Some((chunk_start, pcm)) = self.chunks.front() {
             let chunk_end = *chunk_start + (pcm.len() / BYTES_PER_FRAME) as i64;
-            if chunk_end <= win_end {
+            if chunk_end <= self.cursor_samples {
                 self.chunks.pop_front();
             } else {
                 break;
             }
         }
 
-        self.cursor_samples = win_end;
-        out
     }
 }
 
@@ -364,6 +405,30 @@ mod tests {
         assert_eq!(read_sample(&out, 1919), 0);
         assert_eq!(read_sample(&out, 1920), 300);
         assert_eq!(read_sample(&out, 2399), 300);
+    }
+
+    #[test]
+    fn reads_current_audio_after_the_capture_clock_skips() {
+        let mut timeline = AudioTimeline::new(0);
+        timeline.push(chunk_with_val(0, 480, 100));
+        timeline.push(chunk_with_val(1000, 960, 300));
+        timeline.advance_to(48_480);
+        let output = timeline.pop_samples(480);
+        assert_eq!(read_sample(&output, 0), 300);
+        assert_eq!(read_sample(&output, 479), 300);
+        assert!(timeline.chunks.is_empty());
+    }
+
+    #[test]
+    fn sonar_system_bus_excludes_chat_and_the_final_hardware_mix() {
+        let gaming = "SteelSeries Sonar - Gaming (SteelSeries Sonar Virtual Audio Device)";
+        let media = "SteelSeries Sonar - Media (SteelSeries Sonar Virtual Audio Device)";
+        assert!(is_sonar_system_output(gaming, None));
+        assert!(is_sonar_system_output(media, None));
+        assert!(!is_sonar_system_output(media, Some(media)));
+        assert!(!is_sonar_system_output("SteelSeries Sonar - Chat", None));
+        assert!(!is_sonar_system_output("SteelSeries Sonar - Stream", None));
+        assert!(!is_sonar_system_output("Headphones (SteelSeries Arctis)", None));
     }
 
     #[test]

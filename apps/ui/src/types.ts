@@ -1,10 +1,23 @@
 export type CaptureMode = 'GameDetection' | 'ScreenCapture' | 'ActiveWindow';
 export type AudioMode = 'Devices' | 'Applications';
 
+export interface RecordingProfile {
+  fps?: number | null;
+  height?: number | null;
+  audio_mode?: AudioMode | null;
+  game_audio_enabled?: boolean | null;
+  game_application?: string | null;
+  chat_application?: string | null;
+  audio_device?: string | null;
+  chat_device?: string | null;
+  mic_device?: string | null;
+}
+
 export interface Config {
   mode: CaptureMode;
   fps: number;
   height: number;
+  recording_hotkey?: string;
   buffer_secs: number;
   hotkey: string;
   audio_mode: AudioMode;
@@ -17,12 +30,26 @@ export interface Config {
   start_with_windows: boolean;
   clips_dir: string;
   games: string[];
+  recording?: RecordingProfile;
 }
 
 export type RecorderState = 'Idle' | 'Recording' | 'Saving';
 
+export interface ScreenRecordingStatus {
+  state: 'Idle' | 'Starting' | 'Recording' | 'Paused' | 'Saving';
+  target?: string | null;
+  capture_method?: string | null;
+  last_file: string | null;
+  error: string | null;
+  audio_warnings: (string | null)[];
+  audio_peaks?: number[];
+  elapsed_ms?: number;
+  shortcut_error?: string | null;
+}
+
 export interface RecorderStatus {
   state: RecorderState;
+  clipper_enabled?: boolean;
   target: string | null;
   mode: CaptureMode;
   fps: number;
@@ -32,6 +59,7 @@ export interface RecorderStatus {
   last_clip: string | null;
   error: string | null;
   audio_warnings?: (string | null)[];
+  screen_recording?: ScreenRecordingStatus;
 }
 
 export interface ApplicationAudioOptions {

@@ -468,6 +468,29 @@ kbd {
   height: 36px;
   white-space: nowrap;
 }
+.screen-record-toggle {
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+.screen-record-active {
+  color: var(--primary);
+}
+.recording-monitor {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px 16px;
+  padding: 7px 25px;
+  border-bottom: 1px solid var(--line);
+  flex-shrink: 0;
+}
+.recording-level {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 11px;
+}
+.recording-level meter { width: 52px; accent-color: var(--success); }
 .top-right > .meta-chip {
   margin-right: 4px;
 }
@@ -1590,11 +1613,83 @@ kbd {
 }
 .modal-footer {
   display: flex;
+  align-items: center;
   justify-content: flex-end;
   gap: 10px;
   padding: 16px 26px;
   border-top: 1px solid var(--line);
   flex-shrink: 0;
+}
+.settings-save-status {
+  display: inline-flex;
+  align-items: center;
+  min-height: 20px;
+  margin-left: auto;
+  font-size: 12px;
+}
+.settings-save-indicator {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  color: var(--ink-engraved);
+  transition: opacity 0.3s ease;
+}
+.settings-save-indicator.saved {
+  color: var(--success-text);
+}
+.settings-save-indicator.fading {
+  opacity: 0;
+}
+.settings-save-indicator.error {
+  color: var(--danger-text);
+}
+.settings-spinner {
+  width: 12px;
+  height: 12px;
+  border: 2px solid var(--line);
+  border-top-color: var(--ink-engraved);
+  border-radius: 50%;
+  animation: settings-spin 0.7s linear infinite;
+}
+@keyframes settings-spin {
+  to {
+    transform: rotate(360deg);
+  }
+}
+.settings-retry-btn {
+  padding: 0;
+  border: 0;
+  background: none;
+  color: inherit;
+  font: inherit;
+  text-decoration: underline;
+  cursor: pointer;
+}
+.settings-retry-btn:not(:disabled):hover {
+  color: var(--accent);
+}
+.settings-section-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+}
+.settings-reset-link {
+  padding: 2px 0;
+  border: 0;
+  background: none;
+  color: var(--ink-engraved);
+  font-size: 11px;
+  cursor: pointer;
+}
+.settings-reset-link:not(:disabled):hover {
+  color: var(--accent);
+  text-decoration: underline;
+}
+.settings-reset-link:disabled {
+  color: var(--ink-dim);
+  opacity: 0.55;
+  cursor: default;
 }
 .settings-grid {
   display: grid;
@@ -1954,9 +2049,6 @@ kbd {
   .top-right {
     margin-left: auto;
   }
-  .top-center .mode-switch {
-    margin-left: auto;
-  }
   .status-label {
     max-width: 260px;
   }
@@ -2084,9 +2176,6 @@ kbd {
   }
   .top-center {
     flex-wrap: wrap;
-  }
-  .top-center .mode-switch {
-    margin-left: 0;
   }
   .library-main {
     flex-direction: column;
