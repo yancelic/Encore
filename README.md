@@ -10,8 +10,8 @@ Windows and Apple Silicon macOS are stable releases. Ubuntu 24.04+ x64 and Linux
 
 | Platform | Status | Download |
 | --- | --- | --- |
-| Windows 10/11 x64 | **Stable — v0.7.0** | [Windows installer](https://github.com/yancelic/Encore/releases/download/v0.7.0/Encore_0.7.0_x64-setup.exe) |
-| macOS 15+ Apple Silicon | **Stable — v0.7.0** | [macOS `.dmg`](https://github.com/yancelic/Encore/releases/download/v0.7.0/Encore_0.7.0_aarch64.dmg) |
+| Windows 10/11 x64 | **Stable — v0.8.0** | [Windows installer](https://github.com/yancelic/Encore/releases/download/v0.8.0/Encore_0.8.0_x64-setup.exe) |
+| macOS 15+ Apple Silicon | **Stable — v0.8.0** | [macOS `.dmg`](https://github.com/yancelic/Encore/releases/download/v0.8.0/Encore_0.8.0_aarch64.dmg) |
 | Ubuntu 24.04+ x64 | **Beta — not yet tested on a real device** | [Build and test guide](docs/cross-platform.md#ubuntu) |
 | Linux x86_64 via Flatpak | **Beta — not yet tested on a real device** | [Build and test guide](docs/cross-platform.md#flatpak) |
 
@@ -21,7 +21,7 @@ Windows and Apple Silicon macOS are stable releases. Ubuntu 24.04+ x64 and Linux
 
 Development previews are published only by an explicitly requested manual release run; pushes and pull requests do not publish packages. Check [Releases](https://github.com/yancelic/Encore/releases) for available previews. Published previews include `BUILD.json` with their source commit and CI run, plus checksums, and use manual installation. Normal Windows and Apple Silicon macOS downloads remain the stable packages above.
 
-[All releases](https://github.com/yancelic/Encore/releases) · [Stable release notes](https://github.com/yancelic/Encore/releases/tag/v0.7.0)
+[All releases](https://github.com/yancelic/Encore/releases) · [Stable release notes](https://github.com/yancelic/Encore/releases/tag/v0.8.0)
 
 The Windows installer bundles `encore-ui.exe`, the headless `encore-recorder.exe` service and `ffmpeg.exe`.
 
@@ -36,6 +36,14 @@ The Windows installer bundles `encore-ui.exe`, the headless `encore-recorder.exe
 - **Clip library & export tools:** Search, filter by game, favorite, trim clips, export `9:16` vertical videos, build multi-clip montages, and copy clip files straight to the Windows clipboard (`CF_HDROP`).
 - **Share the current edit:** Share Clip uses the selected trim range without requiring Save Trim, and combines Game, Chat and Microphone into one stereo audio stream with the selected mute and volume settings. Library Copy also creates a mixed share file. Source clips keep their separate tracks for editing.
 - **Signed in-app updates:** Check for updates at startup or in Settings, then confirm download and restart. Encore verifies the package before stopping recording and waits for accepted saves and exports. Users on 0.4.0 or earlier must install 0.5.0 manually once to enable future in-app updates.
+
+### Full recordings on Windows
+
+Choose **Games** or **Screen**, then select **Record Game** or **Record Screen**. The recording controls show elapsed time and audio levels and let you pause, resume, or stop. The tray menu and the configurable **Ctrl+Alt+R** shortcut also start and stop recordings. Completed recordings appear in the library as MP4 files.
+
+Replay clips and full recordings share the capture source. Under **Settings → Clipping** and **Video recording**, set video quality and audio routing independently; full recordings inherit clip settings until overridden, and **Same as clips** restores inheritance. Settings save automatically. Changing only full-recording settings preserves the replay buffer.
+
+Recordings save desktop or game, chat, and microphone audio on separate tracks. In either profile's **Audio** section, choose **Sonar Gaming + Media + Aux** to combine those playback channels on the system or game track. Windows Graphics Capture may show the system capture border around a game window or display.
 
 ## Workspace Structure
 

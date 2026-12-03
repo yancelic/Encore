@@ -5,18 +5,19 @@ use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
 use std::sync::mpsc::{self, Receiver};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
-use encore_common::ipc::{RecorderState, RecorderStatus};
+use encore_common::ipc::{RecorderState, RecorderStatus, ScreenRecordingState};
 use encore_common::{AudioMode, Config};
 use encore_encode::RingBuffer;
 use windows::Foundation::{TimeSpan, TypedEventHandler};
-use windows::Graphics::Capture::{Direct3D11CaptureFramePool, GraphicsCaptureItem};
+use windows::Graphics::Capture::{Direct3D11CaptureFramePool, GraphicsCaptureItem, GraphicsCaptureSession};
+use windows::Graphics::SizeInt32;
 use windows::Graphics::DirectX::DirectXPixelFormat;
 use windows::Win32::Foundation::HWND;
 use windows::Win32::Graphics::Direct3D11::{
     D3D11_BIND_RENDER_TARGET, D3D11_BIND_SHADER_RESOURCE, D3D11_BOX, D3D11_TEXTURE2D_DESC,
-    D3D11_USAGE_DEFAULT, ID3D11Texture2D,
+    D3D11_USAGE_DEFAULT, ID3D11RenderTargetView, ID3D11Texture2D,
 };
 use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_SAMPLE_DESC};
 use windows::Win32::Graphics::Gdi::{GetMonitorInfoW, HMONITOR, MONITORINFO};
@@ -30,8 +31,10 @@ use crate::clock::{self, HighResTimer};
 use crate::diagnostics::{CaptureCounters, ReplayCounters, Stats};
 use crate::encoder::{self, Err, MfGpu, ReplayEncoder};
 use crate::save_worker::SaveWorker;
+use crate::screen_recording::{RecordingFile, ScreenSession, SavedRecording};
 #[cfg(test)]
-use crate::{clip, encoder::SampleWriter};
+use crate::clip;
+use crate::encoder::SampleWriter;
 
 pub(crate) const AUDIO_LOOKBACK_100NS: i64 = 250_000; // 25 ms behind real time so WASAPI packets have arrived
 const INITIAL_GPU_SLOTS: usize = 6;
@@ -86,12 +89,14 @@ impl CaptureControl {
         self.stop.load(Ordering::Relaxed) || self.thread.as_ref().is_none_or(|t| t.is_finished())
     }
 
-    pub fn stop(mut self) -> Result<(), Err> {
+    pub fn request_stop(&self) {
         self.stop.store(true, Ordering::Relaxed);
-        {
-            let _g = self.state.lock().unwrap();
-            self.notify.notify_all();
-        }
+        let _guard = self.state.lock().unwrap();
+        self.notify.notify_all();
+    }
+
+    pub fn stop(mut self) -> Result<(), Err> {
+        self.request_stop();
         if let Some(t) = self.thread.take() {
             let _ = t.join();
         }
@@ -101,11 +106,7 @@ impl CaptureControl {
 
 impl Drop for CaptureControl {
     fn drop(&mut self) {
-        self.stop.store(true, Ordering::Relaxed);
-        {
-            let _g = self.state.lock().unwrap();
-            self.notify.notify_all();
-        }
+        self.request_stop();
         if let Some(t) = self.thread.take() {
             let _ = t.join();
         }
@@ -161,7 +162,65 @@ fn create_gpu_texture(gpu: &MfGpu, w: u32, h: u32) -> Result<ID3D11Texture2D, Er
 }
 
 fn create_gpu_slots(gpu: &MfGpu, w: u32, h: u32) -> Result<Vec<ID3D11Texture2D>, Err> {
-    (0..INITIAL_GPU_SLOTS).map(|_| create_gpu_texture(gpu, w, h)).collect()
+    (0..INITIAL_GPU_SLOTS)
+        .map(|_| create_gpu_texture(gpu, w, h))
+        .collect()
+}
+
+struct LetterboxSlot {
+    tex: ID3D11Texture2D,
+    rtv: ID3D11RenderTargetView,
+    cleared_for: Option<(u32, u32)>,
+}
+
+struct LetterboxPool {
+    dims: (u32, u32),
+    slots: Vec<LetterboxSlot>,
+}
+
+impl LetterboxPool {
+    fn new(dims: (u32, u32)) -> Self {
+        Self { dims, slots: Vec::new() }
+    }
+
+    fn copy_frame(
+        &mut self,
+        gpu: &MfGpu,
+        src: &ID3D11Texture2D,
+        src_dims: (u32, u32),
+    ) -> Result<ID3D11Texture2D, Err> {
+        let idx = if let Some(i) = (0..self.slots.len()).find(|&i| com_ref_count(&self.slots[i].tex) == 1) {
+            i
+        } else if self.slots.len() < MAX_GPU_SLOTS {
+            let tex = create_gpu_texture(gpu, self.dims.0, self.dims.1)?;
+            let mut rtv = None;
+            unsafe { gpu.device.CreateRenderTargetView(&tex, None, Some(&mut rtv))? };
+            let rtv = rtv.ok_or("CreateRenderTargetView returned None")?;
+            self.slots.push(LetterboxSlot { tex, rtv, cleared_for: None });
+            self.slots.len() - 1
+        } else {
+            0
+        };
+        let slot = &mut self.slots[idx];
+        if slot.cleared_for != Some(src_dims) {
+            unsafe {
+                gpu.context.ClearRenderTargetView(&slot.rtv, &[0.0, 0.0, 0.0, 1.0]);
+            }
+            slot.cleared_for = Some(src_dims);
+        }
+        let cw = src_dims.0.min(self.dims.0);
+        let ch = src_dims.1.min(self.dims.1);
+        if cw > 0 && ch > 0 {
+            let copy_box = D3D11_BOX { left: 0, top: 0, front: 0, right: cw, bottom: ch, back: 1 };
+            unsafe {
+                gpu.context.CopySubresourceRegion(&slot.tex, 0, 0, 0, 0, src, 0, Some(&copy_box));
+            }
+        }
+        unsafe {
+            gpu.context.Flush();
+        }
+        Ok(slot.tex.clone())
+    }
 }
 
 /// COM refcount of `tex` (1 when only `SharedFrames` holds it; >1 while MF holds an `IMFSample`).
@@ -230,108 +289,121 @@ fn application_game_audio(target: CaptureTarget, owner_pid: Option<u32>, enabled
     }
 }
 
+fn primary_audio_source(target: CaptureTarget, owner_pid: Option<u32>, cfg: &Config) -> Option<audio::AudioSource> {
+    let device_enabled = !cfg.audio_device.as_deref().is_some_and(|device| device.eq_ignore_ascii_case("off"));
+    match cfg.audio_mode {
+        AudioMode::Devices => device_enabled.then(|| {
+            audio::AudioSource::Device(audio::AudioSourceKind::Loopback, cfg.audio_device.clone())
+        }),
+        AudioMode::Applications => application_game_audio(target, owner_pid, cfg.game_audio_enabled),
+    }
+}
+
 fn spawn_audio_track(
-    source: Option<audio::AudioSource>,
+    source: audio::AudioSource,
     track: usize,
     label: &'static str,
     stop: &Arc<AtomicBool>,
     status: &Arc<Mutex<RecorderStatus>>,
-) -> (Option<Receiver<AudioChunk>>, Option<JoinHandle<()>>) {
-    let Some(source) = source else { return (None, None) };
+    screen: bool,
+) -> (Receiver<AudioChunk>, JoinHandle<()>) {
     let (tx, rx) = mpsc::sync_channel(32);
     let stop_c = stop.clone();
     let status = status.clone();
-    let h = thread::spawn(move || match source {
-        audio::AudioSource::Device(kind, want) => {
-            if let Err(e) = audio::run(kind, label, tx, want, stop_c) {
-                audio::warning(&status, track, Some(format!("{label} audio device is unavailable; this track is silent. Check Settings. ({e})")));
+    let h = thread::spawn(move || {
+        let warning = |message: Option<String>| {
+            let mut status = status.lock().unwrap();
+            let warnings = if screen { &mut status.screen_recording.audio_warnings } else { &mut status.audio_warnings };
+            if warnings[track] != message {
+                if let Some(message) = &message { eprintln!("audio: {message}"); }
+                warnings[track] = message;
             }
+        };
+        match source {
+            audio::AudioSource::Device(kind, want) => {
+                if let Err(e) = audio::run(kind, label, tx, want, stop_c) {
+                    warning(Some(format!("{label} audio device is unavailable; this track is silent. Check Settings. ({e})")));
+                }
+            }
+            application => audio::run_application(application, track, tx, stop_c, warning),
         }
-        application => audio::run_application(application, track, tx, stop_c, status),
     });
-    (Some(rx), Some(h))
+    (rx, h)
+}
+
+enum CapturePurpose {
+    Replay { game: Option<String>, save: Arc<AtomicBool> },
+    Screen(ScreenSession),
+}
+
+struct ReplaySession {
+    buffer: Arc<Mutex<RingBuffer>>,
+    saver: SaveWorker,
+    save: Arc<AtomicBool>,
+}
+
+struct AudioInput {
+    receiver: Receiver<AudioChunk>,
+    timeline: AudioTimeline,
+}
+
+fn render_audio_track(inputs: &mut [AudioInput], start: u64, end: u64, output_count: usize) -> Vec<u8> {
+    let mut sources = inputs.iter_mut().map(|input| {
+        input.timeline.advance_to(start as i64);
+        input.timeline.pop_samples((end - start) as usize)
+    });
+    let output_bytes = output_count * audio::BYTES_PER_FRAME;
+    let Some(mut pcm) = sources.next() else { return vec![0; output_bytes]; };
+    for source in sources {
+        for (sample, extra) in pcm.chunks_exact_mut(2).zip(source.chunks_exact(2)) {
+            let total = i16::from_le_bytes([sample[0], sample[1]]).saturating_add(i16::from_le_bytes([extra[0], extra[1]]));
+            sample.copy_from_slice(&total.to_le_bytes());
+        }
+    }
+    if pcm.len() > output_bytes {
+        pcm.truncate(output_bytes);
+    } else if pcm.len() < output_bytes {
+        pcm.extend_from_within(pcm.len() - audio::BYTES_PER_FRAME..);
+    }
+    pcm
+}
+
+enum CaptureWriter {
+    Replay(ReplayEncoder),
+    Screen(SampleWriter),
+}
+
+impl CaptureWriter {
+    fn samples(&self) -> &SampleWriter {
+        match self {
+            Self::Replay(writer) => writer.samples(),
+            Self::Screen(writer) => writer,
+        }
+    }
+}
+
+struct WindowsFrames {
+    item: GraphicsCaptureItem,
+    pool: Direct3D11CaptureFramePool,
+    session: GraphicsCaptureSession,
+    frame: i64,
+    closed: Option<i64>,
+}
+
+impl Drop for WindowsFrames {
+    fn drop(&mut self) {
+        let _ = self.pool.RemoveFrameArrived(self.frame);
+        if let Some(token) = self.closed { let _ = self.item.RemoveClosed(token); }
+        let _ = self.session.Close();
+        let _ = self.pool.Close();
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
-fn run_session(
-    target: CaptureTarget,
-    game_name: Option<String>,
-    cfg: Config,
-    save: Arc<AtomicBool>,
-    stop: Arc<AtomicBool>,
-    shared: Arc<Mutex<SharedFrames>>,
-    notify: Arc<Condvar>,
-    status: Arc<Mutex<RecorderStatus>>,
-) {
-    encoder::ensure_com_mta();
-    let owner_pid = target_process_id(target);
-    if !target_is_available(target, owner_pid) { return; }
-    let gpu = match MfGpu::new() {
-        Ok(g) => Arc::new(g),
-        Err(e) => {
-            eprintln!("GPU/MF init failed: {e}");
-            return;
-        }
-    };
-    let item = match create_capture_item(target) {
-        Ok(i) => i,
-        Err(e) => {
-            eprintln!("Could not create WGC capture item: {e}");
-            return;
-        }
-    };
-    let init_size = match item.Size() {
-        Ok(s) if s.Width >= 2 && s.Height >= 2 => s,
-        Ok(_) => {
-            eprintln!("Capture target has zero size");
-            return;
-        }
-        Err(e) => {
-            eprintln!("Could not query capture item size: {e}");
-            return;
-        }
-    };
-    let init_dims = ((init_size.Width as u32) & !1, (init_size.Height as u32) & !1);
-    {
-        let mut st = shared.lock().unwrap();
-        st.dims = init_dims;
-    }
-
-    let fps = cfg.fps.clamp(1, 240);
-    let replay = Arc::new(Mutex::new(RingBuffer::new(std::time::Duration::from_secs(cfg.buffer_secs.max(1) as u64), REPLAY_MAX_BYTES)));
-    let mut active = match open_replay_encoder(&gpu, replay.clone(), init_dims, cfg.height, fps) {
-        Ok(writer) => Some(writer),
-        Err(error) => { eprintln!("RAM replay encoder initialization failed: {error}"); return; }
-    };
-    let saver = SaveWorker::new(gpu.clone(), game_name, status.clone());
-    let mut active_dims = init_dims;
-
-    // Spawn up to 3 audio capture threads: Game (0), Chat (1), Mic (2).
-    let audio_stop = Arc::new(AtomicBool::new(false));
-    let mut audio_rxs: [Option<Receiver<AudioChunk>>; 3] = [None, None, None];
-    let mut audio_threads: Vec<JoinHandle<()>> = Vec::new();
-
-    status.lock().unwrap().audio_warnings = Default::default();
-    let enabled = |s: &Option<String>| s.as_deref().is_some_and(|s| !s.is_empty() && !s.eq_ignore_ascii_case("off"));
-    let sources = match cfg.audio_mode {
-        AudioMode::Devices => [
-            (!cfg.audio_device.as_deref().is_some_and(|s| s.eq_ignore_ascii_case("off")))
-                .then(|| audio::AudioSource::Device(audio::AudioSourceKind::Loopback, cfg.audio_device.clone())),
-            enabled(&cfg.chat_device).then(|| audio::AudioSource::Device(audio::AudioSourceKind::Loopback, cfg.chat_device.clone())),
-        ],
-        AudioMode::Applications => [
-            application_game_audio(target, owner_pid, cfg.game_audio_enabled),
-            cfg.chat_application.as_deref().filter(|exe| encore_common::processes::valid_executable(exe))
-                .map(|exe| audio::AudioSource::Application(exe.to_string())),
-        ],
-    };
-    let mic = enabled(&cfg.mic_device).then(|| audio::AudioSource::Device(audio::AudioSourceKind::Capture, cfg.mic_device.clone()));
-    for (track, (source, label)) in sources.into_iter().chain([mic]).zip(["Game", "Chat", "Microphone"]).enumerate() {
-        let (rx, thread) = spawn_audio_track(source, track, label, &audio_stop, &status);
-        audio_rxs[track] = rx;
-        if let Some(thread) = thread { audio_threads.push(thread); }
-    }
-
+fn start_windows_capture(
+    item: GraphicsCaptureItem, init_size: SizeInt32, gpu: &Arc<MfGpu>, fps: u32,
+    stop: &Arc<AtomicBool>, shared: &Arc<Mutex<SharedFrames>>, notify: &Arc<Condvar>,
+) -> Result<WindowsFrames, Err> {
     // Bound capture delivery to the recording rate where Windows supports it.
     let pool = match Direct3D11CaptureFramePool::CreateFreeThreaded(
         &gpu.winrt_device,
@@ -341,20 +413,17 @@ fn run_session(
     ) {
         Ok(p) => p,
         Err(e) => {
-            eprintln!("CreateFreeThreaded failed: {e}");
-            audio_stop.store(true, Ordering::Relaxed);
-            return;
+            return Err(format!("Could not create the Windows capture frame pool: {e}").into());
         }
     };
     let session = match pool.CreateCaptureSession(&item) {
         Ok(s) => s,
         Err(e) => {
-            eprintln!("CreateCaptureSession failed: {e}");
             let _ = pool.Close();
-            audio_stop.store(true, Ordering::Relaxed);
-            return;
+            return Err(format!("Could not create the Windows capture session: {e}").into());
         }
     };
+    // Windows retains the indicator when borderless capture permission is unavailable.
     let _ = session.SetIsBorderRequired(false);
     match session.SetMinUpdateInterval(TimeSpan { Duration: 10_000_000 / fps as i64 }) {
         Ok(()) => println!("WGC capture interval set to {fps} fps; software copy limiter enabled."),
@@ -441,105 +510,24 @@ fn run_session(
                 .filter(|&t| (now_qpc - t).abs() < 5_000_000)
                 .unwrap_or(now_qpc);
 
-            let (slot, dst_tex) = {
-                let mut st = shared.lock().unwrap();
-                if st.dims != even || st.slots.is_empty() {
-                    if let Ok(new_slots) = create_gpu_slots(&gpu, even.0, even.1) {
-                        st.slots = new_slots;
-                        st.dims = even;
-                        st.latest = None;
-                        st.enc_in_use = None;
-                        st.limiter = FrameLimiter::new(fps);
-                    } else {
-                        drop(st);
-                        let _ = f.Close();
-                        return Ok(());
-                    }
-                }
-                if !st.limiter.allow(frame_qpc) {
-                    st.counters.throttled += 1;
-                    drop(st);
-                    let _ = f.Close();
-                    return Ok(());
-                }
-                let slot = match free_gpu_slot(&st) {
-                    Some(i) => i,
-                    None if st.slots.len() < MAX_GPU_SLOTS => {
-                        if let Ok(extra) = create_gpu_texture(&gpu, even.0, even.1) {
-                            st.slots.push(extra);
-                            st.slots.len() - 1
-                        } else {
-                            st.counters.busy_drops += 1;
-                            drop(st);
-                            let _ = f.Close();
-                            return Ok(());
-                        }
-                    }
-                    None => {
-                        st.counters.busy_drops += 1;
-                        drop(st);
-                        let _ = f.Close();
-                        return Ok(());
-                    }
-                };
-                let dst = st.slots[slot].clone();
-                (slot, dst)
-            };
-
-            // Rate-limited frames never reach texture extraction or GPU copy submission.
-            let surf = f.Surface()?;
-            let acc: IDirect3DDxgiInterfaceAccess = surf.cast()?;
-            let src_tex: ID3D11Texture2D = unsafe { acc.GetInterface()? };
-            let mut src_desc = D3D11_TEXTURE2D_DESC::default();
-            unsafe { src_tex.GetDesc(&mut src_desc) };
-            let cw = even.0.min(src_desc.Width);
-            let ch = even.1.min(src_desc.Height);
-            if cw == 0 || ch == 0 {
-                let _ = f.Close();
-                return Ok(());
-            }
-            let copy_box = D3D11_BOX { left: 0, top: 0, front: 0, right: cw, bottom: ch, back: 1 };
-            unsafe {
-                gpu.context.CopySubresourceRegion(&dst_tex, 0, 0, 0, 0, &src_tex, 0, Some(&copy_box));
-                gpu.context.Flush();
-            }
+            let copied = copy_capture_frame(&gpu, &shared, &notify, fps, || {
+                let surf = f.Surface()?;
+                let access: IDirect3DDxgiInterfaceAccess = surf.cast()?;
+                unsafe { access.GetInterface() }
+            }, even, frame_qpc, cb_t0);
             let _ = f.Close();
-
-            let cb_ns = cb_t0.elapsed().as_nanos() as u64;
-            {
-                let mut st = shared.lock().unwrap();
-                if st.dims == even {
-                    if st.seq > st.encoded_seq {
-                        st.counters.superseded += 1;
-                    }
-                    st.latest = Some(slot);
-                    st.seq += 1;
-                    st.latest_qpc = frame_qpc;
-                    st.counters.copied += 1;
-                    if st.first_frame_qpc.is_none() {
-                        st.first_frame_qpc = Some(frame_qpc);
-                    }
-                    st.counters.copy_callback_ns += cb_ns;
-                    st.counters.copy_callback_max_ns = st.counters.copy_callback_max_ns.max(cb_ns);
-                }
-                notify.notify_one();
-            }
-            Ok(())
+            copied
         }
     }));
 
     if let Err(e) = &frame_tok {
-        eprintln!("FrameArrived registration failed: {e}");
         if let Some(tok) = closed_tok { let _ = item.RemoveClosed(tok); }
         let _ = session.Close();
         let _ = pool.Close();
-        audio_stop.store(true, Ordering::Relaxed);
-        for handle in audio_threads { let _ = handle.join(); }
-        return;
+        return Err(format!("Could not subscribe to Windows capture frames: {e}").into());
     }
 
     if let Err(e) = session.StartCapture() {
-        eprintln!("StartCapture failed: {e}");
         if let Ok(tok) = frame_tok {
             let _ = pool.RemoveFrameArrived(tok);
         }
@@ -548,31 +536,201 @@ fn run_session(
         }
         let _ = session.Close();
         let _ = pool.Close();
-        audio_stop.store(true, Ordering::Relaxed);
-        for h in audio_threads {
-            let _ = h.join();
+        return Err(format!("Could not start Windows capture: {e}").into());
+    }
+
+    Ok(WindowsFrames { item, pool, session, frame: frame_tok?, closed: closed_tok })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn copy_capture_frame(
+    gpu: &MfGpu, shared: &Mutex<SharedFrames>, notify: &Condvar, fps: u32,
+    source: impl FnOnce() -> windows::core::Result<ID3D11Texture2D>, even: (u32, u32), frame_qpc: i64, cb_t0: Instant,
+) -> windows::core::Result<()> {
+    let (slot, dst_tex) = {
+        let mut st = shared.lock().unwrap();
+        if st.dims != even || st.slots.is_empty() {
+            if let Ok(new_slots) = create_gpu_slots(&gpu, even.0, even.1) {
+                st.slots = new_slots;
+                st.dims = even;
+                st.latest = None;
+                st.enc_in_use = None;
+                st.limiter = FrameLimiter::new(fps);
+            } else {
+                return Ok(());
+            }
         }
-        return;
+        if !st.limiter.allow(frame_qpc) {
+            st.counters.throttled += 1;
+            return Ok(());
+        }
+        let slot = match free_gpu_slot(&st) {
+            Some(i) => i,
+            None if st.slots.len() < MAX_GPU_SLOTS => {
+                if let Ok(extra) = create_gpu_texture(&gpu, even.0, even.1) {
+                    st.slots.push(extra);
+                    st.slots.len() - 1
+                } else {
+                    st.counters.busy_drops += 1;
+                    return Ok(());
+                }
+            }
+            None => {
+                st.counters.busy_drops += 1;
+                return Ok(());
+            }
+        };
+        let dst = st.slots[slot].clone();
+        (slot, dst)
+    };
+
+    let src_tex = source()?;
+    let mut src_desc = D3D11_TEXTURE2D_DESC::default();
+    unsafe { src_tex.GetDesc(&mut src_desc) };
+    let cw = even.0.min(src_desc.Width);
+    let ch = even.1.min(src_desc.Height);
+    if cw == 0 || ch == 0 {
+        return Ok(());
+    }
+    let copy_box = D3D11_BOX { left: 0, top: 0, front: 0, right: cw, bottom: ch, back: 1 };
+    unsafe {
+        gpu.context.CopySubresourceRegion(&dst_tex, 0, 0, 0, 0, &src_tex, 0, Some(&copy_box));
+        gpu.context.Flush();
+    }
+
+    let cb_ns = cb_t0.elapsed().as_nanos() as u64;
+    {
+        let mut st = shared.lock().unwrap();
+        if st.dims == even {
+            if st.seq > st.encoded_seq {
+                st.counters.superseded += 1;
+            }
+            st.latest = Some(slot);
+            st.seq += 1;
+            st.latest_qpc = frame_qpc;
+            st.counters.copied += 1;
+            if st.first_frame_qpc.is_none() {
+                st.first_frame_qpc = Some(frame_qpc);
+            }
+            st.counters.copy_callback_ns += cb_ns;
+            st.counters.copy_callback_max_ns = st.counters.copy_callback_max_ns.max(cb_ns);
+        }
+        notify.notify_one();
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_session(
+    target: CaptureTarget,
+    purpose: CapturePurpose,
+    cfg: Config,
+    stop: Arc<AtomicBool>,
+    shared: Arc<Mutex<SharedFrames>>,
+    notify: Arc<Condvar>,
+    status: Arc<Mutex<RecorderStatus>>,
+) -> Result<Option<SavedRecording>, Err> {
+    if stop.load(Ordering::Relaxed) { return Ok(None); }
+    encoder::ensure_com_mta();
+    let owner_pid = target_process_id(target);
+    if !target_is_available(target, owner_pid) {
+        return Err("The capture source is unavailable".into());
+    }
+    let gpu = Arc::new(MfGpu::new().map_err(|e| format!("GPU/MF initialization failed: {e}"))?);
+    let item = create_capture_item(target).map_err(|e| format!("Could not create the Windows capture source: {e}"))?;
+    let init_size = item.Size()?;
+    if init_size.Width < 2 || init_size.Height < 2 {
+        return Err("The capture source has no visible area".into());
+    }
+    let init_dims = ((init_size.Width as u32) & !1, (init_size.Height as u32) & !1);
+    {
+        let mut st = shared.lock().unwrap();
+        st.dims = init_dims;
+    }
+
+    let fps = cfg.fps.clamp(1, 240);
+    let (screen, replay, writer) = match purpose {
+        CapturePurpose::Replay { game, save } => {
+            let buffer = Arc::new(Mutex::new(RingBuffer::new(Duration::from_secs(cfg.buffer_secs.max(1) as u64), REPLAY_MAX_BYTES)));
+            let writer = open_replay_encoder(&gpu, buffer.clone(), init_dims, cfg.height, fps)
+                .map_err(|error| format!("RAM replay encoder initialization failed: {error}"))?;
+            let saver = SaveWorker::new(gpu.clone(), game, status.clone());
+            (None, Some(ReplaySession { buffer, saver, save }), CaptureWriter::Replay(writer))
+        }
+        CapturePurpose::Screen(session) => {
+            status.lock().unwrap().screen_recording.capture_method = Some("Windows Graphics Capture".into());
+            let file = RecordingFile::new(&cfg.clips_dir, target)?;
+            let writer = file.open(&gpu, init_dims, cfg.height, fps)?;
+            (Some((session, file)), None, CaptureWriter::Screen(writer))
+        }
+    };
+    let mut active = Some(writer);
+    let mut active_dims = init_dims;
+
+    let windows_frames = start_windows_capture(item, init_size, &gpu, fps, &stop, &shared, &notify)?;
+
+    // Route sources into the same three tracks for replay clips and full recordings.
+    let audio_stop = Arc::new(AtomicBool::new(false));
+    let mut audio_rxs: [Vec<Receiver<AudioChunk>>; 3] = std::array::from_fn(|_| Vec::new());
+    let mut audio_threads: Vec<JoinHandle<()>> = Vec::new();
+
+    if screen.is_none() { status.lock().unwrap().audio_warnings = Default::default(); }
+    let enabled = |s: &Option<String>| s.as_deref().is_some_and(|s| !s.is_empty() && !s.eq_ignore_ascii_case("off"));
+    let primary = if cfg.audio_mode == AudioMode::Devices && cfg.audio_device.as_deref() == Some("sonar") {
+        let outputs = audio::sonar_system_outputs(cfg.chat_device.as_deref());
+        if outputs.is_empty() {
+            let warning = Some("Sonar playback channels are unavailable. Check Sonar or choose a playback device in Settings.".into());
+            let mut status = status.lock().unwrap();
+            if screen.is_some() {
+                status.screen_recording.audio_warnings[0] = warning;
+            } else {
+                status.audio_warnings[0] = warning;
+            }
+        }
+        outputs.into_iter().map(|device| audio::AudioSource::Device(audio::AudioSourceKind::Loopback, Some(device))).collect()
+    } else {
+        primary_audio_source(target, owner_pid, &cfg).into_iter().collect::<Vec<_>>()
+    };
+    let chat = match cfg.audio_mode {
+        AudioMode::Devices => enabled(&cfg.chat_device)
+            .then(|| audio::AudioSource::Device(audio::AudioSourceKind::Loopback, cfg.chat_device.clone())),
+        AudioMode::Applications => cfg.chat_application.as_deref().filter(|exe| encore_common::processes::valid_executable(exe))
+            .map(|exe| audio::AudioSource::Application(exe.to_string())),
+    };
+    let mic = enabled(&cfg.mic_device).then(|| audio::AudioSource::Device(audio::AudioSourceKind::Capture, cfg.mic_device.clone()));
+    let primary_label = if matches!(target, CaptureTarget::Monitor(_)) { "System" } else { "Game" };
+    for (track, (sources, label)) in [primary, chat.into_iter().collect(), mic.into_iter().collect()].into_iter().zip([primary_label, "Chat", "Microphone"]).enumerate() {
+        for source in sources {
+            let (rx, thread) = spawn_audio_track(source, track, label, &audio_stop, &status, screen.is_some());
+            audio_rxs[track].push(rx);
+            audio_threads.push(thread);
+        }
     }
 
     // Wait for Frame 0
-    let mut t0_100ns = {
+    let mut interruption = None;
+    let t0_100ns = {
         let mut st = shared.lock().unwrap();
+        let deadline = Instant::now() + Duration::from_secs(10);
         while st.latest.is_none() && !stop.load(Ordering::Relaxed) {
-            st = notify.wait_timeout(st, std::time::Duration::from_millis(250)).unwrap().0;
+            st = notify.wait_timeout(st, Duration::from_millis(250)).unwrap().0;
             if !target_is_available(target, owner_pid) {
+                interruption = Some("The capture source became unavailable".into());
+                stop.store(true, Ordering::Relaxed);
+            }
+            if screen.is_some() && Instant::now() >= deadline && st.latest.is_none() && !stop.load(Ordering::Relaxed) {
+                interruption = Some("Windows did not deliver any screen frames".into());
                 stop.store(true, Ordering::Relaxed);
             }
         }
         st.first_frame_qpc.unwrap_or_else(clock::qpc_100ns)
     };
 
+    let mut recorded_frame = false;
     if !stop.load(Ordering::Relaxed) {
-        let mut timelines = [
-            AudioTimeline::new(t0_100ns),
-            AudioTimeline::new(t0_100ns),
-            AudioTimeline::new(t0_100ns),
-        ];
+        let mut audio_inputs = audio_rxs.map(|receivers| receivers.into_iter().map(|receiver| AudioInput {
+            receiver, timeline: AudioTimeline::new(t0_100ns),
+        }).collect::<Vec<_>>());
         let timer = HighResTimer::new();
         let mut stats = Stats::from_env();
 
@@ -580,6 +738,10 @@ fn run_session(
         let mut local_idx: u64 = 0;
         let mut last_seq: u64 = 0;
         let mut next_target_check = Instant::now();
+        let mut next_meter_update = Instant::now();
+        let mut audio_peaks = [0; 3];
+        let mut metering_active = false;
+        let mut letterbox = LetterboxPool::new(active_dims);
 
         while !stop.load(Ordering::Relaxed) {
             // Closed events are not delivered reliably on every Windows/driver combination.
@@ -587,6 +749,7 @@ fn run_session(
             if Instant::now() >= next_target_check {
                 next_target_check = Instant::now() + std::time::Duration::from_millis(250);
                 if !target_is_available(target, owner_pid) {
+                    interruption = Some("The capture source became unavailable".into());
                     stop.store(true, Ordering::Relaxed);
                     break;
                 }
@@ -606,16 +769,23 @@ fn run_session(
             if now - wakeup_100ns > 5_000_000 {
                 let behind_frames = (((now - wakeup_100ns) as i128 * fps as i128) / 10_000_000) as i64;
                 if behind_frames > 0 {
-                    t0_100ns += encoder::ticks_100ns(behind_frames as u64, fps);
+                    global_idx += behind_frames as u64;
                 }
             }
 
-            for (track, rx_opt) in audio_rxs.iter().enumerate() {
-                if let Some(rx) = rx_opt {
-                    while let Ok(chunk) = rx.try_recv() {
-                        timelines[track].push(chunk);
-                    }
+            for input in audio_inputs.iter_mut().flatten() {
+                while let Ok(chunk) = input.receiver.try_recv() {
+                    input.timeline.push(chunk);
                 }
+            }
+
+            let capture_begin = encoder::audio_samples_at_frame(global_idx, fps);
+            let capture_end = encoder::audio_samples_at_frame(global_idx + 1, fps);
+            if screen.is_some() && status.lock().unwrap().screen_recording.state == ScreenRecordingState::Paused {
+                for input in audio_inputs.iter_mut().flatten() { input.timeline.advance_to(capture_end as i64); }
+                audio_peaks = [0; 3];
+                global_idx += 1;
+                continue;
             }
 
             let (slot, tex, cur_dims, seq, frame_qpc) = {
@@ -631,42 +801,82 @@ fn run_session(
 
             // Drain the old epoch before clearing history. Pending saves still own their
             // immutable old-size snapshots and remain charged to this same memory budget.
-            if cur_dims != active_dims {
-                if let Some(writer) = active.take() {
-                    if let Err(error) = writer.finish() { eprintln!("draining replay encoder: {error}"); }
-                }
-                replay.lock().unwrap().clear();
-                active_dims = cur_dims;
-                local_idx = 0;
-                match open_replay_encoder(&gpu, replay.clone(), active_dims, cfg.height, fps) {
-                    Ok(writer) => active = Some(writer),
-                    Err(e) => {
-                        eprintln!("replay encoder restart failed after resize: {e}");
-                        shared.lock().unwrap().enc_in_use = None;
-                        break;
+            let encode_tex = if cur_dims != active_dims {
+                if let Some(replay) = &replay {
+                    if let Some(CaptureWriter::Replay(writer)) = active.take() {
+                        if let Err(error) = writer.finish() { eprintln!("draining replay encoder: {error}"); }
+                    }
+                    replay.buffer.lock().unwrap().clear();
+                    active_dims = cur_dims;
+                    local_idx = 0;
+                    match open_replay_encoder(&gpu, replay.buffer.clone(), active_dims, cfg.height, fps) {
+                        Ok(writer) => active = Some(CaptureWriter::Replay(writer)),
+                        Err(e) => {
+                            interruption = Some(format!("Replay encoder restart failed after resize: {e}"));
+                            break;
+                        }
+                    }
+                    tex
+                } else {
+                    match letterbox.copy_frame(&gpu, &tex, cur_dims) {
+                        Ok(lb_tex) => lb_tex,
+                        Err(e) => {
+                            interruption = Some(format!("Could not prepare resized recording frame: {e}"));
+                            break;
+                        }
                     }
                 }
-            }
+            } else {
+                tex
+            };
 
             let s0 = encoder::audio_samples_at_frame(local_idx, fps);
             let s1 = encoder::audio_samples_at_frame(local_idx + 1, fps);
             let a_pts = encoder::ticks_100ns(s0, 48_000);
             let a_dur = encoder::ticks_100ns(s1, 48_000) - a_pts;
             let sample_count = (s1 - s0) as usize;
-            let pcms: [Vec<u8>; 3] = std::array::from_fn(|t| timelines[t].pop_samples(sample_count));
-
-            if let Some(ref writer) = active {
+            let pcms: [Vec<u8>; 3] = std::array::from_fn(|t| render_audio_track(&mut audio_inputs[t], capture_begin, capture_end, sample_count));
+            if let Some((session, _)) = &screen {
+                let requested = session.meters_requested(now);
+                if requested {
+                    for ((peak, pcm), inputs) in audio_peaks.iter_mut().zip(&pcms).zip(&audio_inputs) {
+                        if inputs.is_empty() { continue; }
+                        let new_peak = pcm.chunks_exact(2).map(|s| i16::from_le_bytes([s[0], s[1]]).unsigned_abs()).max().unwrap_or(0);
+                        *peak = (*peak).max(new_peak);
+                    }
+                } else {
+                    audio_peaks = [0; 3];
+                }
+                if (requested || metering_active) && Instant::now() >= next_meter_update {
+                    let mut status = status.lock().unwrap();
+                    if status.screen_recording.state != ScreenRecordingState::Paused {
+                        status.screen_recording.audio_peaks = std::mem::take(&mut audio_peaks);
+                    }
+                    next_meter_update = Instant::now() + Duration::from_millis(100);
+                    metering_active = requested;
+                }
+            }
+            {
+                let writer = active.as_ref().unwrap().samples();
                 let v_pts = encoder::ticks_100ns(local_idx, fps);
                 let v_dur = encoder::ticks_100ns(local_idx + 1, fps) - v_pts;
                 let submit_start = Instant::now();
                 let frame_age = clock::qpc_100ns() - frame_qpc;
-                let result = writer.write_video(&tex, v_pts, v_dur);
+                let result = writer.write_video(&encode_tex, v_pts, v_dur);
                 if let Some(stats) = stats.as_mut() {
                     stats.video(result.is_ok(), seq == last_seq, submit_start.elapsed().as_nanos(), frame_age);
                 }
                 if let Err(e) = result {
+                    if screen.is_some() {
+                        interruption = Some(format!("Could not write recording video: {e}"));
+                        break;
+                    }
                     eprintln!("write_video failed: {e}");
                 } else {
+                    if !recorded_frame {
+                        recorded_frame = true;
+                        if let Some((session, _)) = &screen { session.recording(); }
+                    }
                     last_seq = seq;
                     let mut st = shared.lock().unwrap();
                     st.encoded_seq = st.encoded_seq.max(seq);
@@ -674,10 +884,15 @@ fn run_session(
                 for (t, pcm) in pcms.iter().enumerate() {
                     if let Err(e) = writer.write_audio(t, pcm, a_pts, a_dur) {
                         eprintln!("write_audio[{t}] failed: {e}");
+                        if screen.is_some() {
+                            interruption = Some(format!("Could not write recording audio: {e}"));
+                            break;
+                        }
                         if let Some(stats) = stats.as_mut() { stats.audio_error(); }
                     }
                 }
             }
+            if interruption.is_some() { break; }
 
             {
                 let mut st = shared.lock().unwrap();
@@ -696,25 +911,24 @@ fn run_session(
                         (std::mem::take(&mut st.counters), st.slots.len())
                     };
                     let out_dims = encore_common::scale_dimensions(active_dims.0, active_dims.1, cfg.height);
-                    let replay_stats = {
-                        let buffer = replay.lock().unwrap();
+                    let replay_stats = replay.as_ref().map_or_else(ReplayCounters::default, |replay| {
+                        let buffer = replay.buffer.lock().unwrap();
                         ReplayCounters {
                             bytes: buffer.live_bytes(), limit: buffer.max_bytes(), history_ms: buffer.available_duration().as_millis(),
-                            memory_drops: buffer.memory_drops(), memory_evictions: buffer.memory_evictions(), pending_saves: saver.pending(),
+                            memory_drops: buffer.memory_drops(), memory_evictions: buffer.memory_evictions(), pending_saves: replay.saver.pending(),
                         }
-                    };
+                    });
                     stats.report(counters, slots, active_dims, out_dims, fps, replay_stats);
                 }
             }
 
-            let want_save = save.swap(false, Ordering::Relaxed);
-            if want_save {
+            if let (Some(replay), Some(CaptureWriter::Replay(writer))) = (&replay, &active) {
+                if !replay.save.swap(false, Ordering::Relaxed) { continue; }
                 let result = (|| -> Result<(), String> {
-                    if saver.pending() >= 2 { return Err("Replay save queue is busy; wait for the current clips to finish".into()); }
-                    let writer = active.as_ref().ok_or("Replay encoder is unavailable")?;
+                    if replay.saver.pending() >= 2 { return Err("Replay save queue is busy; wait for the current clips to finish".into()); }
                     let snapshot = writer.snapshot(std::time::Duration::from_secs(cfg.buffer_secs.max(1) as u64)).map_err(|e| e.to_string())?;
                     let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_nanos();
-                    saver.submit(snapshot, cfg.clips_dir.join(format!("Encore_{stamp}.mp4")))
+                    replay.saver.submit(snapshot, cfg.clips_dir.join(format!("Encore_{stamp}.mp4")))
                 })();
                 if let Err(error) = result {
                     eprintln!("Replay save request: {error}");
@@ -722,26 +936,33 @@ fn run_session(
                 }
             }
         }
-
-        if let Some(writer) = active.take() {
-            if let Err(error) = writer.finish() { eprintln!("draining replay encoder: {error}"); }
-        }
     }
 
-    if let Ok(tok) = frame_tok {
-        let _ = pool.RemoveFrameArrived(tok);
-    }
-    if let Some(tok) = closed_tok {
-        let _ = item.RemoveClosed(tok);
-    }
-    let _ = session.Close();
-    let _ = pool.Close();
+    if let Some((session, _)) = &screen { session.saving(); }
+
+    drop(windows_frames);
 
     audio_stop.store(true, Ordering::Relaxed);
     for h in audio_threads {
         let _ = h.join();
     }
-    drop(saver); // Finish bounded pending saves before Media Foundation shuts down.
+    match active {
+        Some(CaptureWriter::Replay(writer)) => {
+            if recorded_frame {
+                if let Err(error) = writer.finish() { eprintln!("draining replay encoder: {error}"); }
+            }
+        }
+        Some(CaptureWriter::Screen(writer)) => {
+            if recorded_frame {
+                let (_, file) = screen.unwrap();
+                return file.finalize(writer, interruption).map(Some);
+            }
+        }
+        None => {}
+    }
+    // Finish pending replay saves before Media Foundation shuts down.
+    drop(replay);
+    interruption.map_or(Ok(None), |error| Err(error.into()))
 }
 
 /// Start capturing `target` (a monitor or a window) in the background.
@@ -752,6 +973,24 @@ pub fn start(
     save: Arc<AtomicBool>,
     status: Arc<Mutex<RecorderStatus>>,
 ) -> Result<CaptureControl, Err> {
+    spawn_session(target, CapturePurpose::Replay { game: game_name, save }, cfg, status)
+}
+
+pub(crate) fn start_screen(
+    target: CaptureTarget,
+    cfg: &Config,
+    status: Arc<Mutex<RecorderStatus>>,
+    session: ScreenSession,
+) -> Result<CaptureControl, Err> {
+    spawn_session(target, CapturePurpose::Screen(session), cfg, status)
+}
+
+fn spawn_session(
+    target: CaptureTarget,
+    purpose: CapturePurpose,
+    cfg: &Config,
+    status: Arc<Mutex<RecorderStatus>>,
+) -> Result<CaptureControl, Err> {
     let stop = Arc::new(AtomicBool::new(false));
     let notify = Arc::new(Condvar::new());
     let shared = Arc::new(Mutex::new(SharedFrames::new((0, 0), cfg.fps)));
@@ -760,10 +999,19 @@ pub fn start(
     let stop_c = stop.clone();
     let shared_c = shared.clone();
     let notify_c = notify.clone();
-    let thread = thread::spawn(move || {
-        run_session(target, game_name, cfg_c, save, stop_c.clone(), shared_c.clone(), notify_c.clone(), status.clone());
+    let screen = match &purpose {
+        CapturePurpose::Screen(session) => Some(session.clone()),
+        CapturePurpose::Replay { .. } => None,
+    };
+    let thread = thread::Builder::new().spawn(move || {
+        let result = run_session(target, purpose, cfg_c, stop_c.clone(), shared_c.clone(), notify_c.clone(), status.clone());
+        if let Some(session) = &screen {
+            session.finished(result);
+        } else if let Err(error) = result {
+            eprintln!("Replay capture: {error}");
+        }
         // Also wake the supervisor/consumers when startup or an encoder failed asynchronously.
-        if !stop_c.swap(true, Ordering::Relaxed) {
+        if !stop_c.swap(true, Ordering::Relaxed) && screen.is_none() {
             let mut st = status.lock().unwrap();
             st.state = RecorderState::Idle;
             st.target = None;
@@ -771,7 +1019,7 @@ pub fn start(
         }
         let _guard = shared_c.lock().unwrap();
         notify_c.notify_all();
-    });
+    })?;
 
     Ok(CaptureControl { stop, notify, state: shared, thread: Some(thread) })
 }
@@ -789,6 +1037,25 @@ mod tests {
             Some(audio::AudioSource::Process(42))));
         assert!(application_game_audio(CaptureTarget::Monitor(1), None, false).is_none());
         assert!(application_game_audio(CaptureTarget::Window(2), Some(42), false).is_none());
+    }
+
+    #[test]
+    fn primary_audio_follows_device_and_application_settings_in_both_capture_modes() {
+        use audio::{AudioSource, AudioSourceKind};
+        let mut cfg = Config { audio_device: Some("Secondary output".into()), ..Config::default() };
+        let screen = CaptureTarget::Monitor(1);
+        let game = CaptureTarget::Window(2);
+        for target in [screen, game] {
+            assert!(matches!(primary_audio_source(target, Some(42), &cfg), Some(AudioSource::Device(AudioSourceKind::Loopback, Some(device))) if device == "Secondary output"));
+        }
+        cfg.audio_device = Some("OFF".into());
+        assert!(primary_audio_source(screen, None, &cfg).is_none());
+        cfg.audio_mode = AudioMode::Applications;
+        assert!(matches!(primary_audio_source(game, Some(42), &cfg), Some(AudioSource::Process(42))));
+        assert!(matches!(primary_audio_source(screen, None, &cfg), Some(AudioSource::Device(AudioSourceKind::Loopback, None))));
+        cfg.game_audio_enabled = false;
+        assert!(primary_audio_source(game, Some(42), &cfg).is_none());
+        assert!(primary_audio_source(screen, None, &cfg).is_none());
     }
 
     #[test]
@@ -934,7 +1201,82 @@ mod tests {
             last_clip: None,
             error: None,
             audio_warnings: Default::default(),
+            clipper_enabled: None,
+            screen_recording: Default::default(),
         }))
+    }
+
+    #[test]
+    fn recording_meter_demand_expires_without_status_requests() {
+        use crate::screen_recording::ScreenRecorder;
+
+        let status = test_status();
+        let session = ScreenSession::new(status.clone(), Arc::new(|| {}));
+        let recorder = ScreenRecorder::new(session.clone());
+
+        recorder.status_snapshot();
+        assert!(!session.meters_requested(clock::qpc_100ns()));
+
+        status.lock().unwrap().screen_recording.state = ScreenRecordingState::Recording;
+        let before = clock::qpc_100ns();
+        recorder.status_snapshot();
+        let after = clock::qpc_100ns();
+        assert!(session.meters_requested(before));
+        assert!(!session.meters_requested(after + 10_000_000));
+    }
+
+    #[test]
+    #[ignore = "requires an interactive Windows desktop; records only the generated test window"]
+    fn screen_recording_writes_the_full_session_and_publishes_after_stop() {
+        use crate::screen_recording::ScreenRecorder;
+        use encore_common::ipc::ScreenRecordingState;
+
+        let window = crate::test_window::TestWindow::new();
+        let root = std::env::temp_dir().join(format!("encore_screen_test_{}", std::process::id()));
+        let cfg = Config {
+            fps: 30,
+            height: 720,
+            buffer_secs: 1,
+            clips_dir: root.clone(),
+            audio_mode: AudioMode::Devices,
+            audio_device: Some("off".into()),
+            chat_device: Some("off".into()),
+            mic_device: Some("off".into()),
+            ..Config::default()
+        };
+        let status = test_status();
+        let session = ScreenSession::new(status.clone(), Arc::new(|| {}));
+        let mut recorder = ScreenRecorder::new(session);
+        let target = CaptureTarget::Window(window.hwnd);
+        recorder.start_target(target, "Test game".into(), &cfg).unwrap();
+        assert!(recorder.start_target(target, "Test game".into(), &cfg).is_err());
+
+        let deadline = Instant::now() + Duration::from_secs(12);
+        loop {
+            let recording = status.lock().unwrap().screen_recording.clone();
+            if recording.state == ScreenRecordingState::Recording { break; }
+            assert!(recording.error.is_none() && Instant::now() < deadline, "{recording:?}");
+            thread::sleep(Duration::from_millis(20));
+        }
+        thread::sleep(Duration::from_millis(2200));
+        assert!(status.lock().unwrap().screen_recording.last_file.is_none());
+        let staged = std::fs::read_dir(&root).unwrap().next().unwrap().unwrap();
+        assert!(staged.file_name().to_string_lossy().starts_with(".tmp_screen_recording_"));
+
+        recorder.shutdown();
+        let recording = status.lock().unwrap().screen_recording.clone();
+        assert_eq!(recording.state, ScreenRecordingState::Idle);
+        assert!(recording.error.is_none(), "{recording:?}");
+        let path = recording.last_file.unwrap();
+        let result = Command::new(clip::ffmpeg_path()).args(["-i", &path])
+            .args(["-vf", "showinfo", "-an", "-f", "null", "-"]).output().unwrap();
+        let probe = String::from_utf8_lossy(&result.stderr);
+        assert!(result.status.success(), "{probe}");
+        assert!(probe.lines().filter(|line| line.contains("pts_time:")).count() >= 55, "expected about 66 frames");
+        assert_eq!(probe.lines().filter(|line| line.contains("Audio: aac")).count(), 3);
+        assert_eq!(std::fs::read_dir(&root).unwrap().count(), 1);
+        std::fs::remove_file(path).unwrap();
+        std::fs::remove_dir(root).unwrap();
     }
 
     /// Encode 25 seconds continuously into RAM, save once while encoding continues, then
@@ -1013,7 +1355,7 @@ mod tests {
 
             let v_pts = encoder::ticks_100ns(g, fps);
             let v_dur = encoder::ticks_100ns(g + 1, fps) - v_pts;
-            writer.write_video(&textures[slot], v_pts, v_dur).unwrap();
+            writer.samples().write_video(&textures[slot], v_pts, v_dur).unwrap();
 
             let s0 = encoder::audio_samples_at_frame(g, fps);
             let s1 = encoder::audio_samples_at_frame(g + 1, fps);
@@ -1021,9 +1363,9 @@ mod tests {
             let zero_pcm = vec![0u8; pcm.len()];
             let a_pts = encoder::ticks_100ns(s0, 48_000);
             let a_dur = encoder::ticks_100ns(s1, 48_000) - a_pts;
-            writer.write_audio(0, &pcm, a_pts, a_dur).unwrap();
-            writer.write_audio(1, &zero_pcm, a_pts, a_dur).unwrap();
-            writer.write_audio(2, &zero_pcm, a_pts, a_dur).unwrap();
+            writer.samples().write_audio(0, &pcm, a_pts, a_dur).unwrap();
+            writer.samples().write_audio(1, &zero_pcm, a_pts, a_dur).unwrap();
+            writer.samples().write_audio(2, &zero_pcm, a_pts, a_dur).unwrap();
             if g == 700 {
                 let snapshot = writer.snapshot(std::time::Duration::from_secs(5)).unwrap();
                 let output = dir.join("concurrent.mp4");
@@ -1176,7 +1518,6 @@ mod tests {
         let out_dims = encore_common::scale_dimensions(in_dims.0, in_dims.1, 720);
         assert_eq!(out_dims, (1152, 720));
         let fps = 120u32;
-        let bitrate = encore_common::target_bitrate(out_dims.0, out_dims.1, fps);
 
         let desc = D3D11_TEXTURE2D_DESC {
             Width: in_dims.0,
@@ -1194,10 +1535,15 @@ mod tests {
         unsafe { gpu.device.CreateTexture2D(&desc, None, Some(&mut tex)).unwrap() };
         let tex = tex.unwrap();
 
-        let out = std::env::temp_dir().join(format!("encore_scale_test_{}.mp4", std::process::id()));
-        let _ = std::fs::remove_file(&out);
-        let w = SampleWriter::open(&gpu, &out, in_dims, out_dims, fps, bitrate, 3).unwrap();
+        let root = std::env::temp_dir().join(format!("encore_scale_test_{}", std::process::id()));
+        let recording = RecordingFile::new(&root, CaptureTarget::Monitor(1)).unwrap();
+        let w = recording.open(&gpu, in_dims, 720, fps).unwrap();
         let silence = vec![0u8; 48_000 * 4 / fps as usize];
+        let tone: Vec<u8> = (0..silence.len() / 4).flat_map(|index| {
+            let phase = std::f64::consts::TAU * index as f64 / 100.0;
+            let sample = ((phase.sin() * 8_192.0) as i16).to_le_bytes();
+            [sample[0], sample[1], sample[0], sample[1]]
+        }).collect();
         for i in 0..240u64 {
             let v_pts = encoder::ticks_100ns(i, fps);
             let v_dur = encoder::ticks_100ns(i + 1, fps) - v_pts;
@@ -1207,10 +1553,14 @@ mod tests {
             let a_pts = encoder::ticks_100ns(s0, 48_000);
             let a_dur = encoder::ticks_100ns(s1, 48_000) - a_pts;
             for t in 0..3 {
-                w.write_audio(t, &silence, a_pts, a_dur).unwrap();
+                w.write_audio(t, if t == 0 { &tone } else { &silence }, a_pts, a_dur).unwrap();
             }
         }
-        w.finalize().unwrap();
+        let mut staged = std::fs::read_dir(&root).unwrap();
+        assert!(staged.next().unwrap().unwrap().file_name().to_string_lossy().starts_with(".tmp_screen_recording_"));
+        assert!(staged.next().is_none());
+        drop(staged);
+        let out = recording.finalize(w, None).unwrap().path;
 
         let ff = clip::ffmpeg_path();
         let probe = Command::new(&ff)
@@ -1218,7 +1568,16 @@ mod tests {
             .output()
             .unwrap();
         let txt = String::from_utf8_lossy(&probe.stderr);
-        let _ = std::fs::remove_file(&out);
+        let audio = Command::new(&ff).args(["-i"]).arg(&out)
+            .args(["-map", "0:a:0", "-af", "volumedetect", "-vn", "-f", "null", "-"]).output().unwrap();
+        let audio_log = String::from_utf8_lossy(&audio.stderr);
+        let peak = audio_log.lines().find_map(|line| line.split_once("max_volume: ")
+            .and_then(|(_, value)| value.split_whitespace().next()?.parse::<f32>().ok()));
+        std::fs::remove_file(&out).unwrap();
+        std::fs::remove_dir(&root).unwrap();
+        assert!(probe.status.success(), "recording must decode: {txt}");
+        assert!(audio.status.success() && peak.is_some_and(|db| db > -20.0), "recorded tone was missing: {audio_log}");
+        assert_eq!(txt.lines().filter(|line| line.contains("Audio: aac")).count(), 3);
         assert!(txt.contains("1152x720"), "expected 1152x720 output, got:\n{txt}");
         assert!(txt.contains("120 fps"), "expected 120 fps stream, got:\n{txt}");
         let frames = txt.lines().filter(|l| l.contains("pts_time:")).count();

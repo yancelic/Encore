@@ -14,7 +14,7 @@ test('toolbar keeps folder, refresh, current clip properties and Settings in ord
 });
 
 for (const theme of ['light', 'dark'] as const) {
-  test(`${theme} settings show recording essentials first and theme native menu options`, async ({ page }, testInfo) => {
+  test(`${theme} settings show clipping essentials first and theme native menu options`, async ({ page }, testInfo) => {
     await page.setViewportSize({ width: 1020, height: 660 });
     await page.emulateMedia({ colorScheme: theme });
     const errors = await mockDesktop(page);
@@ -30,22 +30,21 @@ for (const theme of ['light', 'dark'] as const) {
     await page.getByLabel('Sort clips').selectOption('Oldest');
     await expect(page.getByLabel('Sort clips')).toHaveValue('Oldest');
     await page.getByRole('button', { name: 'Settings', exact: true }).click();
-    await expect(page.getByRole('tab', { name: 'Recording', exact: true })).toHaveAttribute('aria-selected', 'true');
+    await expect(page.getByRole('tab', { name: 'Clipping', exact: true })).toHaveAttribute('aria-selected', 'true');
     await expect(page.getByRole('radiogroup', { name: 'Replay length', exact: true })).toBeInViewport({ ratio: 1 });
     await expect(page.getByLabel('Save shortcut', { exact: true })).toBeInViewport({ ratio: 1 });
     await expect(page.getByRole('radio', { name: '1080p', exact: true })).toBeInViewport({ ratio: 1 });
     await expect(page.getByRole('radio', { name: '60 FPS', exact: true })).toBeInViewport({ ratio: 1 });
-    await expect(page.getByRole('dialog').getByRole('combobox')).toHaveCount(0);
+    await page.screenshot({ path: testInfo.outputPath(`clipping-${theme}.png`) });
+    expect(await optionColors('#clip-mic-audio option')).toEqual(expected);
+    await page.getByRole('tab', { name: 'Video recording', exact: true }).click();
+    await expect(page.getByRole('tab', { name: 'Video recording', exact: true })).toHaveAttribute('aria-selected', 'true');
     await page.screenshot({ path: testInfo.outputPath(`recording-${theme}.png`) });
-    await page.getByRole('tab', { name: 'Audio', exact: true }).click();
-    expect(await optionColors('#mic-audio option')).toEqual(expected);
-    await expect(page.getByLabel('Microphone', { exact: true })).toBeInViewport({ ratio: 1 });
-    await page.screenshot({ path: testInfo.outputPath(`audio-${theme}.png`) });
     expect(errors).toEqual([]);
   });
 }
 
-test('tab navigation and radio keys preserve drafts across categories and save them together', async ({ page }) => {
+test('tab navigation and radio keys preserve drafts across categories and autosave them', async ({ page }) => {
   const errors = await mockDesktop(page, { config: { buffer_secs: 75 } });
   await page.getByRole('button', { name: 'Settings', exact: true }).click();
   await expect(page.getByRole('radio', { name: '75s (custom)', exact: true })).toBeChecked();
@@ -53,38 +52,70 @@ test('tab navigation and radio keys preserve drafts across categories and save t
   await page.getByRole('radio', { name: '60 FPS', exact: true }).focus();
   await page.keyboard.press('ArrowRight');
   await expect(page.getByRole('radio', { name: '120 FPS', exact: true })).toBeChecked();
-  const recordingTab = page.getByRole('tab', { name: 'Recording', exact: true });
-  await recordingTab.focus();
+  await page.locator('#clip-mic-audio').selectOption('off');
+  const clippingTab = page.getByRole('tab', { name: 'Clipping', exact: true });
+  await clippingTab.focus();
   await page.keyboard.press('ArrowRight');
-  await expect(page.getByRole('tab', { name: 'Audio', exact: true })).toBeFocused();
-  await page.getByLabel('Microphone', { exact: true }).selectOption('off');
-  await page.getByRole('tab', { name: 'Audio', exact: true }).focus();
+  await expect(page.getByRole('tab', { name: 'Video recording', exact: true })).toBeFocused();
+  await page.getByRole('tab', { name: 'Video recording', exact: true }).focus();
   await page.keyboard.press('End');
   await expect(page.getByRole('tab', { name: 'General', exact: true })).toBeFocused();
   await page.getByRole('button', { name: 'Start recorder with Windows', exact: true }).click();
   await page.getByRole('tab', { name: 'General', exact: true }).focus();
   await page.keyboard.press('Home');
-  await expect(recordingTab).toBeFocused();
+  await expect(clippingTab).toBeFocused();
   await expect(page.getByRole('radio', { name: '75s (custom)', exact: true })).toBeChecked();
   await expect(page.getByRole('radio', { name: 'Native', exact: true })).toBeChecked();
-  await page.getByRole('button', { name: 'Save settings', exact: true }).click();
+  await expect(page.getByText('✓ Saved', { exact: true })).toBeVisible();
+  await page.keyboard.press('Escape');
   await expect(page.getByRole('dialog')).toHaveCount(0);
-  const saved = await page.evaluate(() => window.__uiCalls.find(call => call.command === 'save_config')?.args.cfg);
-  expect(saved).toMatchObject({ buffer_secs: 75, height: 0, fps: 120, mic_device: 'off', start_with_windows: true });
+  const savedCalls = await page.evaluate(() => window.__uiCalls.filter(call => call.command === 'save_config'));
+  expect(savedCalls.at(-1)?.args.cfg).toMatchObject({ buffer_secs: 75, height: 0, fps: 120, mic_device: 'off', start_with_windows: true });
   await expect(page.locator('.top-right .meta-chip')).toHaveText('75s·Native·120fps');
   expect(errors).toEqual([]);
 });
 
-test('switching settings categories cancels shortcut listening and Cancel discards recording changes', async ({ page }) => {
+test('switching settings categories cancels shortcut listening and closing flushes pending save', async ({ page }) => {
   await mockDesktop(page);
   await page.getByRole('button', { name: 'Settings', exact: true }).click();
   await page.getByRole('radio', { name: '120s', exact: true }).check();
   await page.getByLabel('Save shortcut', { exact: true }).click();
-  await page.getByRole('tab', { name: 'Audio', exact: true }).click();
-  await page.getByRole('tab', { name: 'Recording', exact: true }).click();
+  await page.getByRole('tab', { name: 'Video recording', exact: true }).click();
+  await page.getByRole('tab', { name: 'Clipping', exact: true }).click();
   await expect(page.getByLabel('Save shortcut', { exact: true })).toContainText('Alt+S');
-  await page.getByRole('button', { name: 'Cancel', exact: true }).click();
+  await page.keyboard.press('Escape');
+  await expect(page.getByRole('dialog')).toHaveCount(0);
+  await expect.poll(async () => {
+    const calls = await page.evaluate(() => window.__uiCalls.filter(call => call.command === 'save_config'));
+    return calls.at(-1)?.args.cfg.buffer_secs;
+  }).toBe(120);
+});
+
+test('clipping and video recording profiles save independently and support Same as clips reset', async ({ page }) => {
+  const errors = await mockDesktop(page);
   await page.getByRole('button', { name: 'Settings', exact: true }).click();
-  await expect(page.getByRole('radio', { name: '30s', exact: true })).toBeChecked();
-  expect(await page.evaluate(() => window.__uiCalls.filter(call => call.command === 'save_config'))).toHaveLength(0);
+  const dialog = page.getByRole('dialog');
+
+  await dialog.getByRole('radio', { name: '120 FPS', exact: true }).check();
+  await expect(dialog.getByText('✓ Saved', { exact: true })).toBeVisible();
+  const afterClip = await page.evaluate(() => window.__uiCalls.filter(call => call.command === 'save_config').at(-1)?.args.cfg);
+  expect(afterClip.fps).toBe(120);
+  expect(afterClip.recording?.fps).toBeUndefined();
+
+  await dialog.getByRole('tab', { name: 'Video recording', exact: true }).click();
+  const recPanel = dialog.locator('#settings-panel-recording');
+  await expect(recPanel.getByRole('radio', { name: '120 FPS', exact: true })).toBeChecked();
+  await recPanel.getByRole('radio', { name: '30 FPS', exact: true }).check();
+  await expect(dialog.getByText('✓ Saved', { exact: true })).toBeVisible();
+  const afterRecording = await page.evaluate(() => window.__uiCalls.filter(call => call.command === 'save_config').at(-1)?.args.cfg);
+  expect(afterRecording.fps).toBe(120);
+  expect(afterRecording.recording?.fps).toBe(30);
+
+  await recPanel.getByRole('button', { name: 'Same as clips', exact: true }).first().click();
+  await expect(recPanel.getByRole('radio', { name: '120 FPS', exact: true })).toBeChecked();
+  await expect(dialog.getByText('✓ Saved', { exact: true })).toBeVisible();
+  const afterReset = await page.evaluate(() => window.__uiCalls.filter(call => call.command === 'save_config').at(-1)?.args.cfg);
+  expect(afterReset.fps).toBe(120);
+  expect(afterReset.recording?.fps).toBeUndefined();
+  expect(errors).toEqual([]);
 });

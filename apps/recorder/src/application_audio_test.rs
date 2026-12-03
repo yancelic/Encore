@@ -124,12 +124,16 @@ fn application_audio_filters_tree_and_reconnects() {
         state: RecorderState::Recording, target: None, mode: encore_common::CaptureMode::GameDetection,
         fps: 60, height: 720, buffer_secs: 2, hotkey: "Alt+S".into(), last_clip: None, error: None,
         audio_warnings: Default::default(),
+        clipper_enabled: None,
+        screen_recording: Default::default(),
     }));
     let stop = Arc::new(AtomicBool::new(false));
     let (tx, rx) = mpsc::sync_channel(32);
     let capture = Capture { stop: stop.clone(), thread: Some(std::thread::spawn({
         let status = status.clone();
-        move || audio::run_application(AudioSource::Application(app_name), 1, tx, stop, status)
+        move || audio::run_application(AudioSource::Application(app_name), 1, tx, stop, |message| {
+            status.lock().unwrap().audio_warnings[1] = message;
+        })
     })) };
     std::thread::sleep(Duration::from_millis(100));
     assert!(status.lock().unwrap().audio_warnings[1].as_deref().is_some_and(|s| s.contains("not running")));
@@ -143,7 +147,9 @@ fn application_audio_filters_tree_and_reconnects() {
     let game_capture = Capture { stop: game_stop.clone(), thread: Some(std::thread::spawn({
         let status = status.clone();
         let pid = unrelated.0.id();
-        move || audio::run_application(AudioSource::Process(pid), 0, game_tx, game_stop, status)
+        move || audio::run_application(AudioSource::Process(pid), 0, game_tx, game_stop, |message| {
+            status.lock().unwrap().audio_warnings[0] = message;
+        })
     })) };
     let game_samples = std::thread::spawn(move || collect(&game_rx, 3));
     let first_pcm = collect(&rx, 3);

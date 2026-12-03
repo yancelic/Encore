@@ -19,6 +19,8 @@ pub(crate) mod procs;
 pub(crate) mod recorder;
 #[path = "save_worker.rs"]
 pub(crate) mod save_worker;
+#[path = "screen_recording.rs"]
+pub(crate) mod screen_recording;
 #[path = "target.rs"]
 pub(crate) mod target;
 #[cfg(test)]
@@ -36,7 +38,7 @@ pub(crate) mod tray;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
-use encore_common::ipc::{RecorderState, RecorderStatus};
+use encore_common::ipc::{RecorderState, RecorderStatus, ScreenRecordingState};
 use encore_common::tray_icon::TrayBadge;
 use encore_common::{parse_hotkey, CaptureMode, Config};
 use global_hotkey::hotkey::HotKey;
@@ -79,6 +81,9 @@ fn apply_cli_overrides(cfg: &mut Config, args: &[String]) {
 }
 
 fn badge_for_status(st: &RecorderStatus) -> TrayBadge {
+    if st.screen_recording.state != ScreenRecordingState::Idle {
+        return TrayBadge::Recording;
+    }
     match st.state {
         RecorderState::Idle => TrayBadge::Ready,
         RecorderState::Recording | RecorderState::Saving => TrayBadge::Recording,
@@ -86,6 +91,19 @@ fn badge_for_status(st: &RecorderStatus) -> TrayBadge {
 }
 
 fn format_status_text(st: &RecorderStatus) -> (String, String) {
+    let screen_status = match st.screen_recording.state {
+        ScreenRecordingState::Starting => Some("Starting recording...".into()),
+        ScreenRecordingState::Recording => Some(format!("Recording {}", st.screen_recording.target.as_deref().unwrap_or("selected source"))),
+        ScreenRecordingState::Paused => Some("Recording paused".into()),
+        ScreenRecordingState::Saving => Some("Saving recording...".into()),
+        ScreenRecordingState::Idle => None,
+    };
+    if let Some(text) = screen_status {
+        return (format!("Encore - {text}"), format!("Status: {text}"));
+    }
+    if st.clipper_enabled == Some(false) {
+        return ("Encore - Clipper off".into(), "Status: Clipper off".into());
+    }
     let tip = match st.state {
         RecorderState::Idle => format!("Encore - Ready ({:?})", st.mode),
         RecorderState::Recording => format!("Encore - Recording {}", st.target.as_deref().unwrap_or("")),
@@ -189,6 +207,15 @@ mod tray_window_tests {
     }
 }
 
+fn replay_config_changed(old: &Config, new: &Config) -> bool {
+    let mut normalized = new.clone();
+    normalized.recording = old.recording.clone();
+    normalized.recording_hotkey = old.recording_hotkey.clone();
+    normalized.start_with_windows = old.start_with_windows;
+    normalized.hotkey = old.hotkey.clone();
+    *old != normalized
+}
+
 pub fn main() {
     unsafe {
         let _ = AttachConsole(ATTACH_PARENT_PROCESS);
@@ -218,21 +245,27 @@ pub fn main() {
     );
 
     let manager = GlobalHotKeyManager::new().expect("hotkey manager");
-    let (mut current_hotkey, initial_hotkey_err) = match try_register_hotkey(&manager, &initial_cfg.hotkey) {
-        Ok(hk) => {
-            println!("Press {} to save the last {}s.", initial_cfg.hotkey, initial_cfg.buffer_secs);
-            (Some(hk), None)
+    let (mut recording_hotkey, recording_hotkey_error) = match initial_cfg.validate_recording_shortcut()
+        .and_then(|()| try_register_hotkey(&manager, &initial_cfg.recording_hotkey))
+    {
+        Ok(hotkey) => (Some(hotkey), None),
+        Err(error) => (None, Some(error)),
+    };
+    let mut clipper_enabled = !args.iter().any(|a| a == "--no-clipper");
+    let (mut current_hotkey, initial_hotkey_err) = if clipper_enabled {
+        match try_register_hotkey(&manager, &initial_cfg.hotkey) {
+            Ok(hk) => (Some(hk), None),
+            Err(e) => (None, Some(e)),
         }
-        Err(e) => {
-            eprintln!("{e}");
-            (None, Some(e))
-        }
+    } else {
+        (None, None)
     };
 
     let hwnd = create_message_window();
     let hotkey_error = Arc::new(Mutex::new(initial_hotkey_err.clone()));
     let status = Arc::new(Mutex::new(RecorderStatus {
         state: RecorderState::Idle,
+        clipper_enabled: Some(clipper_enabled),
         target: None,
         mode: initial_cfg.mode,
         fps: initial_cfg.fps,
@@ -242,6 +275,10 @@ pub fn main() {
         last_clip: None,
         error: initial_hotkey_err,
         audio_warnings: Default::default(),
+        screen_recording: encore_common::ipc::ScreenRecordingStatus {
+            shortcut_error: recording_hotkey_error,
+            ..Default::default()
+        },
     }));
     let cfg_shared = Arc::new(Mutex::new(initial_cfg.clone()));
     let save = Arc::new(AtomicBool::new(false));
@@ -265,12 +302,15 @@ pub fn main() {
         stop.clone(),
         status.clone(),
         hotkey_error.clone(),
-        on_status_change,
+        on_status_change.clone(),
     );
 
+    let screen = screen_recording::ScreenSession::new(status.clone(), on_status_change.clone());
     let ipc_shared = Arc::new(ipc::IpcShared {
         status: status.clone(),
-        reload_ack: Mutex::new(None),
+        control_ack: Mutex::new(None),
+        config: cfg_shared.clone(),
+        screen: Mutex::new(screen_recording::ScreenRecorder::new(screen)),
     });
     ipc::start(hwnd, ipc_shared.clone(), stop.clone());
 
@@ -290,20 +330,25 @@ pub fn main() {
                     tray_icon.retry(&format_status_text(&st).0, badge_for_status(&st));
                 }
                 WM_TRAY_EVENT | tray::WM_TRAY_CALLBACK => {
-                    let (menu_status, hk) = {
+                    let (menu_status, hk, screen_state) = {
                         let st = status.lock().unwrap();
-                        (format_status_text(&st).1, st.hotkey.clone())
+                        (format_status_text(&st).1, st.hotkey.clone(), st.screen_recording.state)
                     };
-                    if let Some(cmd) = tray_icon.handle_callback(msg.lParam, &menu_status, &hk) {
+                    let recording_key = cfg_shared.lock().unwrap().recording_hotkey.clone();
+                    if let Some(cmd) = tray_icon.handle_callback(msg.lParam, &menu_status, &hk, screen_state, clipper_enabled, &recording_key) {
                         let _ = PostMessageW(Some(hwnd), WM_TRAY_CMD, WPARAM(cmd), LPARAM(0));
                     }
                 }
                 WM_TRAY_CMD => {
                     let cmd = msg.wParam.0 & 0xffff;
                     match cmd {
-                        tray::CMD_SAVE_CLIP => {
+                        tray::CMD_SAVE_CLIP if clipper_enabled => {
                             println!("Saving clip (tray)...");
                             save.store(true, Ordering::Relaxed);
+                        }
+                        tray::CMD_TOGGLE_RECORDING => {
+                            let config = cfg_shared.lock().unwrap().clone();
+                            ipc_shared.screen.lock().unwrap().toggle(&config);
                         }
                         tray::CMD_OPEN_UI => {
                             let dir = cfg_shared.lock().unwrap().clips_dir.clone();
@@ -336,13 +381,57 @@ pub fn main() {
                     tray_icon.set_visible(msg.wParam.0 != 0, &tip, badge);
                 }
                 ipc::WM_IPC_SAVE => {
-                    println!("Saving clip (IPC)...");
-                    save.store(true, Ordering::Relaxed);
+                    if clipper_enabled { save.store(true, Ordering::Relaxed); }
+                }
+                ipc::WM_IPC_SET_CLIPPER => {
+                    let Some(ack) = ipc::take_window_reply(&ipc_shared.control_ack, msg.lParam) else { continue };
+                    let enabled = msg.wParam.0 != 0;
+                    if enabled != clipper_enabled {
+                        let error = if enabled {
+                            let config = cfg_shared.lock().unwrap();
+                            match try_register_hotkey(&manager, &config.hotkey) {
+                                Ok(hotkey) => { current_hotkey = Some(hotkey); None }
+                                Err(error) => Some(error),
+                            }
+                        } else {
+                            if let Some(hotkey) = current_hotkey.take() { let _ = manager.unregister(hotkey); }
+                            save.store(false, Ordering::Relaxed);
+                            None
+                        };
+                        clipper_enabled = enabled;
+                        *hotkey_error.lock().unwrap() = error.clone();
+                        {
+                            let mut st = status.lock().unwrap();
+                            st.clipper_enabled = Some(enabled);
+                            st.error = error;
+                        }
+                        reload.store(true, Ordering::Relaxed);
+                        on_status_change();
+                    }
+                    let _ = ack.send(Ok(()));
                 }
                 ipc::WM_IPC_RELOAD => {
+                    let Some(ack) = ipc::take_window_reply(&ipc_shared.control_ack, msg.lParam) else { continue };
                     let mut new_cfg = Config::load();
                     apply_cli_overrides(&mut new_cfg, &args);
-                    let res = match parse_hotkey(&new_cfg.hotkey) {
+                    let changing_source = cfg_shared.lock().unwrap().mode != new_cfg.mode;
+                    let recording = status.lock().unwrap().screen_recording.state != ScreenRecordingState::Idle;
+                    let hotkey = if changing_source && recording {
+                        Err("Stop the recording before changing its source".into())
+                    } else {
+                        parse_hotkey(&new_cfg.hotkey)
+                    };
+                    let mut new_recording_hotkey = None;
+                    let hotkey = hotkey.and_then(|clip_key| {
+                        new_cfg.validate_recording_shortcut()?;
+                        let key = parse_hotkey(&new_cfg.recording_hotkey)?;
+                        if !recording_hotkey.is_some_and(|current| current.id() == key.id()) {
+                            new_recording_hotkey = Some(try_register_hotkey(&manager, &new_cfg.recording_hotkey)?);
+                        }
+                        Ok(clip_key)
+                    });
+                    let res = match hotkey {
+                        Ok(_) if !clipper_enabled => Ok(()),
                         Ok(new_hk) if current_hotkey.is_some_and(|cur| cur.id() == new_hk.id()) => Ok(()),
                         Ok(_) => {
                             if let Some(prev) = current_hotkey {
@@ -370,7 +459,15 @@ pub fn main() {
                         Err(e) => Err(e),
                     };
                     if res.is_ok() {
-                        *cfg_shared.lock().unwrap() = new_cfg.clone();
+                        if let Some(key) = new_recording_hotkey {
+                            if let Some(previous) = recording_hotkey.replace(key) { let _ = manager.unregister(previous); }
+                        }
+                        let should_reload = {
+                            let mut cfg_guard = cfg_shared.lock().unwrap();
+                            let changed = replay_config_changed(&cfg_guard, &new_cfg);
+                            *cfg_guard = new_cfg.clone();
+                            changed
+                        };
                         {
                             let mut st = status.lock().unwrap();
                             st.mode = new_cfg.mode;
@@ -379,17 +476,18 @@ pub fn main() {
                             st.buffer_secs = new_cfg.buffer_secs;
                             st.hotkey = new_cfg.hotkey;
                             st.error = None;
+                            st.screen_recording.shortcut_error = None;
                         }
-                        reload.store(true, Ordering::Relaxed);
+                        if should_reload {
+                            reload.store(true, Ordering::Relaxed);
+                        }
                         let (tip, badge) = {
                             let st = status.lock().unwrap();
                             (format_status_text(&st).0, badge_for_status(&st))
                         };
                         tray_icon.set_state(&tip, badge);
-                    }
-                    if let Some(ack) = ipc_shared.reload_ack.lock().unwrap().take() {
-                        let _ = ack.send(res);
-                    }
+                    } else if let Some(key) = new_recording_hotkey { let _ = manager.unregister(key); }
+                    let _ = ack.send(res);
                 }
                 ipc::WM_IPC_QUIT => {
                     stop.store(true, Ordering::Relaxed);
@@ -399,7 +497,11 @@ pub fn main() {
             }
 
             while let Ok(ev) = GlobalHotKeyEvent::receiver().try_recv() {
-                if current_hotkey.is_some_and(|hk| ev.id == hk.id()) && ev.state == HotKeyState::Pressed {
+                if ev.state != HotKeyState::Pressed { continue; }
+                if recording_hotkey.is_some_and(|hk| ev.id == hk.id()) {
+                    let config = cfg_shared.lock().unwrap().clone();
+                    ipc_shared.screen.lock().unwrap().toggle(&config);
+                } else if current_hotkey.is_some_and(|hk| ev.id == hk.id()) {
                     println!("Saving clip...");
                     save.store(true, Ordering::Relaxed);
                 }
@@ -407,8 +509,29 @@ pub fn main() {
         }
     }
     stop.store(true, Ordering::Relaxed);
+    ipc_shared.screen.lock().unwrap().shutdown();
     // CaptureControl drains accepted replay saves. Keep the process alive until it does.
     if supervisor.join().is_err() {
         eprintln!("Capture supervisor stopped unexpectedly during shutdown");
+    }
+}
+
+#[cfg(test)]
+mod reload_tests {
+    use super::*;
+
+    #[test]
+    fn reload_ignores_recording_only_and_hotkey_changes() {
+        let old = Config::default();
+        let mut only_recording = old.clone();
+        only_recording.recording.fps = Some(30);
+        only_recording.recording_hotkey = "Ctrl+Alt+F9".into();
+        only_recording.hotkey = "Ctrl+Shift+S".into();
+        only_recording.start_with_windows = !old.start_with_windows;
+        assert!(!replay_config_changed(&old, &only_recording));
+
+        let mut clip_fps_changed = old.clone();
+        clip_fps_changed.fps = 120;
+        assert!(replay_config_changed(&old, &clip_fps_changed));
     }
 }

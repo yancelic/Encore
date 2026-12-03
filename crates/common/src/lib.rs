@@ -46,13 +46,29 @@ pub enum AudioMode {
     Applications,
 }
 
+/// Per-recording overrides applied on top of clip settings (`None` inherits the clip value).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct RecordingProfile {
+    pub fps: Option<u32>,
+    pub height: Option<u32>,
+    pub audio_mode: Option<AudioMode>,
+    pub game_audio_enabled: Option<bool>,
+    pub game_application: Option<String>,
+    pub chat_application: Option<String>,
+    pub audio_device: Option<String>,
+    pub chat_device: Option<String>,
+    pub mic_device: Option<String>,
+}
+
 /// User-selectable settings, stored as JSON in the platform's configuration directory.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Config {
     pub mode: CaptureMode,
     pub fps: u32,
     pub height: u32,
+    pub recording_hotkey: String,
     /// Length of the saved clip in seconds.
     pub buffer_secs: u32,
     /// Global hotkey that saves a clip, e.g. "Alt+S".
@@ -64,7 +80,7 @@ pub struct Config {
     pub game_application: Option<String>,
     /// Executable filename, never a window title or persisted PID. None = chat off.
     pub chat_application: Option<String>,
-    /// Track 0 (Game): substring of output device name (`None` = default device, `"off"` = silent).
+    /// Track 0 output device (`None` = default, `"off"` = silent, `"sonar"` = Sonar playback channels on Windows).
     pub audio_device: Option<String>,
     /// Track 1 (Chat): substring of output device name (`None` or `"off"` = silent, `"default"` = default output).
     pub chat_device: Option<String>,
@@ -76,6 +92,8 @@ pub struct Config {
     pub clips_dir: PathBuf,
     /// Executable names that count as games in `GameDetection` mode (case-insensitive).
     pub games: Vec<String>,
+    /// Per-recording overrides for full screen/game recordings.
+    pub recording: RecordingProfile,
 }
 
 impl Default for Config {
@@ -85,6 +103,7 @@ impl Default for Config {
             mode: CaptureMode::GameDetection,
             fps: 60,
             height: 1080,
+            recording_hotkey: "Ctrl+Alt+R".into(),
             buffer_secs: 60,
             hotkey: "Alt+S".into(),
             audio_mode: AudioMode::Devices,
@@ -97,6 +116,7 @@ impl Default for Config {
             start_with_windows: false,
             clips_dir: videos.join("Encore"),
             games: default_games(),
+            recording: RecordingProfile::default(),
         }
     }
 }
@@ -135,6 +155,48 @@ pub fn default_games() -> Vec<String> {
 }
 
 impl Config {
+    /// Return effective settings for full recordings with every `Some` override applied.
+    pub fn for_recording(&self) -> Config {
+        let mut effective = self.clone();
+        if let Some(fps) = self.recording.fps {
+            effective.fps = fps;
+        }
+        if let Some(height) = self.recording.height {
+            effective.height = height;
+        }
+        if let Some(audio_mode) = self.recording.audio_mode {
+            effective.audio_mode = audio_mode;
+        }
+        if let Some(game_audio_enabled) = self.recording.game_audio_enabled {
+            effective.game_audio_enabled = game_audio_enabled;
+        }
+        if let Some(game_application) = &self.recording.game_application {
+            effective.game_application = (!game_application.is_empty()).then(|| game_application.clone());
+        }
+        if let Some(chat_application) = &self.recording.chat_application {
+            effective.chat_application = (!chat_application.is_empty()).then(|| chat_application.clone());
+        }
+        if let Some(audio_device) = &self.recording.audio_device {
+            effective.audio_device = Some(audio_device.clone());
+        }
+        if let Some(chat_device) = &self.recording.chat_device {
+            effective.chat_device = Some(chat_device.clone());
+        }
+        if let Some(mic_device) = &self.recording.mic_device {
+            effective.mic_device = Some(mic_device.clone());
+        }
+        effective
+    }
+
+    #[cfg(windows)]
+    pub fn validate_recording_shortcut(&self) -> Result<(), String> {
+        let recording = parse_hotkey(&self.recording_hotkey)?;
+        if recording.id() == parse_hotkey(&self.hotkey)?.id() {
+            return Err("Choose different shortcuts for Save Clip and Start / Stop Recording".into());
+        }
+        Ok(())
+    }
+
     pub fn validate_audio(&self) -> Result<(), String> {
         if self.audio_mode == AudioMode::Applications {
             if !processes::application_loopback_supported() {
@@ -373,6 +435,67 @@ pub fn validate_hotkey(s: &str) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn recording_profile_inherits_empty_and_applies_individual_overrides() {
+        let mut base = Config {
+            fps: 60,
+            height: 1080,
+            audio_mode: AudioMode::Devices,
+            game_audio_enabled: true,
+            game_application: Some("game.exe".into()),
+            chat_application: Some("Discord.exe".into()),
+            audio_device: Some("Headphones".into()),
+            chat_device: Some("ChatMix".into()),
+            mic_device: Some("Mic".into()),
+            ..Config::default()
+        };
+        assert_eq!(base.for_recording(), base);
+
+        base.recording.fps = Some(30);
+        let eff = base.for_recording();
+        assert_eq!(eff.fps, 30);
+        assert_eq!(eff.height, 1080);
+
+        base.recording = RecordingProfile { height: Some(720), ..Default::default() };
+        assert_eq!(base.for_recording().height, 720);
+        assert_eq!(base.for_recording().fps, 60);
+
+        base.recording = RecordingProfile { audio_mode: Some(AudioMode::Applications), ..Default::default() };
+        assert_eq!(base.for_recording().audio_mode, AudioMode::Applications);
+
+        base.recording = RecordingProfile { game_audio_enabled: Some(false), ..Default::default() };
+        assert!(!base.for_recording().game_audio_enabled);
+
+        base.recording = RecordingProfile { game_application: Some("other.exe".into()), ..Default::default() };
+        assert_eq!(base.for_recording().game_application.as_deref(), Some("other.exe"));
+
+        base.recording = RecordingProfile { chat_application: Some("TeamSpeak.exe".into()), ..Default::default() };
+        assert_eq!(base.for_recording().chat_application.as_deref(), Some("TeamSpeak.exe"));
+
+        base.recording = RecordingProfile { audio_device: Some("off".into()), ..Default::default() };
+        assert_eq!(base.for_recording().audio_device.as_deref(), Some("off"));
+
+        base.recording = RecordingProfile { chat_device: Some("off".into()), ..Default::default() };
+        assert_eq!(base.for_recording().chat_device.as_deref(), Some("off"));
+
+        base.recording = RecordingProfile { mic_device: Some("off".into()), ..Default::default() };
+        assert_eq!(base.for_recording().mic_device.as_deref(), Some("off"));
+    }
+
+    #[test]
+    fn preview_recording_fields_do_not_override_shared_capture_settings() {
+        let config: Config = serde_json::from_str(r#"{
+            "height": 720, "fps": 30, "audio_device": "Headphones",
+            "recording_height": 0, "recording_audio_device": "off", "recording_separate_audio": false
+        }"#).unwrap();
+        assert_eq!((config.height, config.fps), (720, 30));
+        assert_eq!(config.audio_device.as_deref(), Some("Headphones"));
+        let saved = serde_json::to_value(config).unwrap();
+        assert!(saved.get("recording_height").is_none());
+        assert!(saved.get("recording_audio_device").is_none());
+        assert!(saved.get("recording_separate_audio").is_none());
+    }
 
     #[cfg(windows)]
     #[test]

@@ -147,6 +147,10 @@ async fn get_recorder_status() -> Option<RecorderStatus> {
 }
 
 pub fn launch_recorder_blocking(res_dir: Option<&Path>) -> Result<(), String> {
+    launch_recorder_with_args(res_dir, &[])
+}
+
+fn launch_recorder_with_args(res_dir: Option<&Path>, args: &[&str]) -> Result<(), String> {
     if !encore_common::platform::capabilities().recording {
         return Err(encore_common::platform::RECORDING_UNAVAILABLE.into());
     }
@@ -166,6 +170,7 @@ pub fn launch_recorder_blocking(res_dir: Option<&Path>) -> Result<(), String> {
         return macos_permissions::launch_recorder_bundle(&bundle, &log_path);
     }
     let mut child = Command::new(&exe)
+        .args(args)
         .background()
         .stdin(Stdio::null())
         .stdout(Stdio::null())
@@ -197,18 +202,44 @@ pub fn launch_recorder_blocking(res_dir: Option<&Path>) -> Result<(), String> {
 async fn start_recorder(app: AppHandle) -> Result<(), String> {
     let _work = lifecycle::global().begin_export()?;
     let res_dir = app.path().resource_dir().ok();
-    run_blocking(move || launch_recorder_blocking(res_dir.as_deref())).await
+    run_blocking(move || {
+        launch_recorder_blocking(res_dir.as_deref())?;
+        #[cfg(windows)]
+        if matches!(ipc::send_request(&IpcRequest::GetStatus), Ok(IpcResponse::Status(s)) if s.clipper_enabled == Some(false)) {
+            return recorder_control(IpcRequest::SetClipperEnabled(true));
+        }
+        Ok(())
+    }).await
 }
 
 #[tauri::command]
 async fn stop_recorder() -> Result<(), String> {
-    run_blocking(|| match ipc::send_request(&IpcRequest::Shutdown) {
-        Ok(IpcResponse::Ok) => Ok(()),
-        Ok(IpcResponse::Err(e)) => Err(e),
-        Err(_) => Ok(()), // Already offline
-        _ => Err("unexpected response".into()),
+    run_blocking(|| {
+        #[cfg(windows)]
+        match ipc::send_request(&IpcRequest::GetStatus) {
+            Ok(IpcResponse::Status(s)) if s.clipper_enabled.is_some() => {
+                return recorder_control(IpcRequest::SetClipperEnabled(false));
+            }
+            Err(_) => return Ok(()),
+            _ => {}
+        }
+        match ipc::send_request(&IpcRequest::Shutdown) {
+            Ok(IpcResponse::Ok) | Err(_) => Ok(()),
+            Ok(IpcResponse::Err(e)) => Err(e),
+            _ => Err("unexpected response".into()),
+        }
     })
     .await
+}
+
+#[cfg(windows)]
+fn recorder_control(request: IpcRequest) -> Result<(), String> {
+    match ipc::send_request(&request) {
+        Ok(IpcResponse::Ok) => Ok(()),
+        Ok(IpcResponse::Err(error)) => Err(error),
+        Ok(_) => Err("Unexpected recorder response".into()),
+        Err(error) => Err(format!("Could not contact the recorder: {error}")),
+    }
 }
 
 #[tauri::command]
@@ -221,6 +252,37 @@ async fn trigger_save_clip() -> Result<(), String> {
         _ => Err("unexpected response".into()),
     })
     .await
+}
+
+#[tauri::command]
+async fn set_screen_recording(app: AppHandle, enabled: bool) -> Result<(), String> {
+    #[cfg(windows)]
+    {
+        let _work = lifecycle::global().begin_export()?;
+        let res_dir = app.path().resource_dir().ok();
+        run_blocking(move || {
+            let request = if enabled {
+                launch_recorder_with_args(res_dir.as_deref(), &["--no-clipper"])?;
+                IpcRequest::StartScreenRecording
+            } else {
+                IpcRequest::StopScreenRecording
+            };
+            recorder_control(request)
+        }).await
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (app, enabled);
+        Err("Manual screen recording is available on Windows".into())
+    }
+}
+
+#[tauri::command]
+async fn pause_screen_recording(paused: bool) -> Result<(), String> {
+    #[cfg(windows)]
+    return run_blocking(move || recorder_control(IpcRequest::PauseScreenRecording(paused))).await;
+    #[cfg(not(windows))]
+    { let _ = paused; Err("Manual screen recording is available on Windows".into()) }
 }
 
 #[tauri::command]
@@ -292,6 +354,8 @@ fn get_config() -> Config {
 async fn save_config(app: AppHandle, cfg: Config) -> Result<(), String> {
     if encore_common::platform::capabilities().recording {
         encore_common::validate_hotkey(&cfg.hotkey)?;
+        #[cfg(windows)]
+        cfg.validate_recording_shortcut()?;
         cfg.validate_audio()?;
     }
     let res_dir = app.path().resource_dir().ok();
@@ -779,6 +843,10 @@ pub fn run() {
             tauri::async_runtime::spawn_blocking(move || {
                 let _startup = startup;
                 updater::resume_after_update(&handle);
+                #[cfg(windows)]
+                if let Err(error) = launch_recorder_with_args(handle.path().resource_dir().ok().as_deref(), &["--no-clipper"]) {
+                    eprintln!("Could not start recording shortcut service: {error}");
+                }
                 let _ = ipc::send_request(&IpcRequest::SetTrayVisible(true));
             });
             Ok(())
@@ -798,6 +866,8 @@ pub fn run() {
             start_recorder,
             stop_recorder,
             trigger_save_clip,
+            set_screen_recording,
+            pause_screen_recording,
             list_audio_devices,
             list_audio_applications,
             list_capture_applications,

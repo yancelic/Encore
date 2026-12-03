@@ -112,18 +112,19 @@ pub async fn install_update(
     tauri::async_runtime::spawn_blocking(move || {
         guard.wait_for_jobs();
         let resume_path = resume_marker(&app)?;
-        if recorder_is_running()? {
+        let resume_clipper = recorder_is_running()? && clipper_should_resume();
+        if resume_clipper {
             std::fs::create_dir_all(resume_path.parent().unwrap()).map_err(|e| e.to_string())?;
             std::fs::write(&resume_path, b"resume")
                 .map_err(|e| format!("Could not preserve recorder state: {e}"))?;
         }
-        let recorder_was_running = stop_recorder_for_update()?;
+        stop_recorder_for_update()?;
         let _ = on_progress.send(UpdateProgress::Installing);
         // On Windows this launches NSIS and exits the UI; NSIS restarts the new UI.
         // On macOS it replaces the .app bundle in place and returns; Encore relaunches below.
         if let Err(error) = update.install(bytes) {
             drop(guard);
-            if recorder_was_running {
+            if resume_clipper {
                 let resources = app.path().resource_dir().ok();
                 if crate::launch_recorder_blocking(resources.as_deref()).is_ok() {
                     let _ = std::fs::remove_file(&resume_path);
@@ -137,6 +138,14 @@ pub async fn install_update(
     })
     .await
     .map_err(|e| format!("Update task failed: {e}"))?
+}
+
+fn clipper_should_resume() -> bool {
+    #[cfg(windows)]
+    if matches!(ipc::send_request(&IpcRequest::GetStatus), Ok(IpcResponse::Status(status)) if status.clipper_enabled == Some(false)) {
+        return false;
+    }
+    true
 }
 
 fn resume_marker(app: &AppHandle) -> Result<std::path::PathBuf, String> {
@@ -180,14 +189,13 @@ fn singleton_exists(name: &str) -> Result<bool, String> {
     }
 }
 
-fn stop_recorder_for_update() -> Result<bool, String> {
+fn stop_recorder_for_update() -> Result<(), String> {
     if !recorder_is_running()? {
-        return Ok(false);
+        return Ok(());
     }
     // Keep the acknowledgement bounded even if the recorder is not responding.
     request_shutdown()?;
-    wait_for_recorder_exit(Duration::from_secs(60), recorder_is_running)?;
-    Ok(true)
+    wait_for_recorder_exit(Duration::from_secs(60), recorder_is_running)
 }
 
 fn wait_for_recorder_exit(

@@ -122,6 +122,8 @@ mod tests {
             last_clip: None,
             error: None,
             audio_warnings: Default::default(),
+            clipper_enabled: None,
+            screen_recording: Default::default(),
         }));
         let (started_tx, started_rx) = mpsc::channel();
         let (permit_tx, permit_rx) = mpsc::channel();

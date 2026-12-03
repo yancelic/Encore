@@ -1,5 +1,5 @@
 import { usePlatform } from './platform';
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useEffectEvent, useMemo, useRef, useState } from 'react';
 import {
   buildMontage,
   copyClipToClipboard,
@@ -7,8 +7,10 @@ import {
   exportVertical,
   getConfig,
   getRecorderStatus,
+  pauseScreenRecording,
   revealInExplorer,
   saveConfig,
+  setScreenRecording,
   startRecorder,
   stopRecorder,
   syncAndListClips,
@@ -23,6 +25,7 @@ import { MontageModal } from './components/MontageModal';
 import { SettingsModal } from './components/SettingsModal';
 import { TopBar } from './components/TopBar';
 import { useTheme } from './theme';
+import { createRecordingTelemetry } from './recordingTelemetry';
 import { useUpdater } from './updater';
 import { UpdateDialog, UpdateNotice } from './components/Updates';
 import type { CropRect } from './components/CropControls';
@@ -39,7 +42,22 @@ export function App() {
   const platform = usePlatform();
   const theme = useTheme();
   const updater = useUpdater();
-  const [status, setStatus] = useState<RecorderStatus | null>(null);
+  const [status, setStatusSnapshot] = useState<RecorderStatus | null>(null);
+  const [recordingTelemetry] = useState(createRecordingTelemetry);
+  const statusKey = useRef('null');
+  const setStatus = useCallback((latest: RecorderStatus | null) => {
+    recordingTelemetry.update(latest?.screen_recording);
+    let next = latest;
+    if (latest?.screen_recording) {
+      const { elapsed_ms, audio_peaks, ...screenRecording } = latest.screen_recording;
+      next = { ...latest, screen_recording: screenRecording };
+    }
+    // Keep telemetry updates inside the recording monitor while the editor plays.
+    const key = JSON.stringify(next);
+    if (key === statusKey.current) return;
+    statusKey.current = key;
+    setStatusSnapshot(next);
+  }, [recordingTelemetry]);
   const [config, setConfig] = useState<Config | null>(null);
   const [clips, setClips] = useState<ClipRecord[]>([]);
   const [allGames, setAllGames] = useState<string[]>([]);
@@ -59,6 +77,18 @@ export function App() {
   const toastSeq = useRef(1);
   const lastSavedClipRef = useRef<string | null | undefined>(undefined);
   const lastStatusErrorRef = useRef<string | null>(null);
+  const lastScreenFileRef = useRef<string | null | undefined>(undefined);
+  const lastScreenErrorRef = useRef<string | null>(null);
+  const recordingCommandRevision = useRef(0);
+  const configRef = useRef<Config | null>(config);
+  configRef.current = config;
+  const statusRef = useRef<RecorderStatus | null>(status);
+  statusRef.current = status;
+  const saveInFlightRef = useRef<Promise<void> | null>(null);
+  const queuedConfigRef = useRef<{
+    cfg: Config;
+    waiters: { resolve: () => void; reject: (err: unknown) => void }[];
+  } | null>(null);
 
   const pushToast = useCallback((kind: ToastMessage['kind'], text: string) => {
     const id = toastSeq.current++;
@@ -97,39 +127,68 @@ export function App() {
     refreshClips();
   }, [refreshClips]);
 
-  // Poll recorder IPC status cleanly so UI reflects live capture, saved hotkeys, and state changes.
+  const refreshSavedClips = useEffectEvent(refreshClips);
+  const [pageVisible, setPageVisible] = useState(() => !document.hidden);
+  useEffect(() => {
+    const updateVisibility = () => setPageVisible(!document.hidden);
+    document.addEventListener('visibilitychange', updateVisibility);
+    return () => document.removeEventListener('visibilitychange', updateVisibility);
+  }, []);
+  const recordingState = status?.screen_recording?.state ?? 'Idle';
+  const recordingActive = recordingState !== 'Idle';
+  const pollInterval = !pageVisible ? 1600
+    : recordingState === 'Recording' || recordingState === 'Starting' ? 100
+    : recordingState === 'Saving' ? 350 : 1600;
   useEffect(() => {
     if (!platform.recording) return;
     let active = true;
+    let timer: number;
+    let missedPolls = 0;
     const poll = async () => {
+      const revision = recordingCommandRevision.current;
       try {
-        const st = await getRecorderStatus();
-        if (!active) return;
+        const st = await getRecorderStatus().catch(() => null);
+        if (!active || revision !== recordingCommandRevision.current) return;
+        missedPolls = st ? 0 : missedPolls + 1;
+        if (recordingActive && !st && missedPolls < 3) return;
         setStatus(st);
         const err = st?.error ?? null;
         if (err && err !== lastStatusErrorRef.current) {
           pushToast('error', err);
         }
         lastStatusErrorRef.current = err;
+        const screenError = st?.screen_recording?.error ?? st?.screen_recording?.shortcut_error ?? null;
+        if (screenError && screenError !== lastScreenErrorRef.current) {
+          pushToast('error', screenError);
+        }
+        lastScreenErrorRef.current = screenError;
         if (st) {
+          let saved = false;
           const prev = lastSavedClipRef.current;
           lastSavedClipRef.current = st.last_clip;
           if (st.last_clip && st.last_clip !== prev) {
             if (prev !== undefined) pushToast('success', 'New clip captured!');
-            refreshClips();
+            saved = true;
           }
+          const previousScreenFile = lastScreenFileRef.current;
+          const screenFile = st.screen_recording?.last_file ?? null;
+          lastScreenFileRef.current = screenFile;
+          if (screenFile && screenFile !== previousScreenFile) {
+            if (previousScreenFile !== undefined) pushToast('success', 'Recording saved');
+            saved = true;
+          }
+          if (saved) refreshSavedClips();
         }
-      } catch {
-        if (active) setStatus(null);
+      } finally {
+        if (active) timer = window.setTimeout(poll, pollInterval);
       }
     };
     poll();
-    const timer = window.setInterval(poll, 1600);
     return () => {
       active = false;
-      window.clearInterval(timer);
+      window.clearTimeout(timer);
     };
-  }, [pushToast, refreshClips, platform.recording]);
+  }, [pushToast, setStatus, platform.recording, recordingActive, pollInterval]);
 
   const activeClip = useMemo(
     () => clips.find((c) => c.id === activeClipId) ?? null,
@@ -147,7 +206,7 @@ export function App() {
         pushToast('error', st.error);
       } else {
         lastStatusErrorRef.current = null;
-        pushToast('success', 'Background clip recorder started');
+        pushToast('success', 'Clipper started');
       }
     } catch (e) {
       pushToast('error', String(e));
@@ -160,8 +219,8 @@ export function App() {
     setBusyAction('stop');
     try {
       await stopRecorder();
-      setStatus(null);
-      pushToast('info', 'Background recorder stopped');
+      setStatus(platform.os === 'windows' ? await getRecorderStatus() : null);
+      pushToast('info', 'Clipper stopped');
     } catch (e) {
       pushToast('error', String(e));
     } finally {
@@ -182,11 +241,41 @@ export function App() {
     }
   };
 
+  const handleScreenRecording = async (enabled: boolean) => {
+    recordingCommandRevision.current++;
+    setBusyAction(enabled ? 'screen-start' : 'screen-stop');
+    try {
+      await setScreenRecording(enabled);
+      const latest = await getRecorderStatus();
+      recordingCommandRevision.current++;
+      setStatus(latest);
+    } catch (e) {
+      pushToast('error', String(e));
+    } finally {
+      setBusyAction(null);
+    }
+  };
+
+  const handlePauseRecording = async (paused: boolean) => {
+    recordingCommandRevision.current++;
+    setBusyAction('recording-pause');
+    try {
+      await pauseScreenRecording(paused);
+      const latest = await getRecorderStatus();
+      recordingCommandRevision.current++;
+      setStatus(latest);
+    } catch (error) {
+      pushToast('error', String(error));
+    } finally {
+      setBusyAction(null);
+    }
+  };
+
   const handleChangeMode = async (mode: CaptureMode) => {
-    const base = config ?? (await getConfig());
-    const next: Config = { ...base, mode };
     setBusyAction('mode');
     try {
+      const base = config ?? (await getConfig());
+      const next: Config = { ...base, mode };
       await saveConfig(next);
       setConfig(next);
       setStatus(await getRecorderStatus());
@@ -201,21 +290,42 @@ export function App() {
     }
   };
 
-  const handleSaveConfig = async (next: Config) => {
-    setBusyAction('settings');
-    try {
-      await saveConfig(next);
-      setConfig(next);
-      setStatus(await getRecorderStatus());
-      setSettingsOpen(false);
-      pushToast('success', 'Settings saved & applied');
-      refreshClips();
-    } catch (e) {
-      pushToast('error', String(e));
-    } finally {
-      setBusyAction(null);
+  const performSaveConfig = useCallback(async (next: Config) => {
+    if ((statusRef.current?.screen_recording?.state ?? 'Idle') !== 'Idle' && next.mode !== configRef.current?.mode) {
+      throw new Error('Stop the recording before changing its source.');
     }
-  };
+    await saveConfig(next);
+    configRef.current = next;
+    setConfig(next);
+    if (platform.recording) {
+      setStatus(await getRecorderStatus());
+    }
+    refreshClips();
+  }, [platform.recording, refreshClips, setStatus]);
+
+  const handleSaveConfig = useCallback((next: Config): Promise<void> => {
+    return new Promise<void>((resolve, reject) => {
+      queuedConfigRef.current = {
+        cfg: next,
+        waiters: [...(queuedConfigRef.current?.waiters ?? []), { resolve, reject }],
+      };
+      if (saveInFlightRef.current) return;
+      saveInFlightRef.current = (async () => {
+        while (queuedConfigRef.current) {
+          const batch = queuedConfigRef.current;
+          queuedConfigRef.current = null;
+          try {
+            await performSaveConfig(batch.cfg);
+            batch.waiters.forEach((waiter) => waiter.resolve());
+          } catch (error) {
+            batch.waiters.forEach((waiter) => waiter.reject(error));
+          }
+        }
+      })().finally(() => {
+        saveInFlightRef.current = null;
+      });
+    });
+  }, [performSaveConfig]);
 
   const handleToggleFavorite = async (clip: ClipRecord) => {
     const next = !clip.favorite;
@@ -353,11 +463,14 @@ export function App() {
     <div className="app-shell" onDragStart={(event) => event.preventDefault()}>
       <TopBar
         status={status}
+        recordingTelemetry={recordingTelemetry}
         config={config}
         busyAction={busyAction}
         onStartRecorder={handleStartRecorder}
         onStopRecorder={handleStopRecorder}
         onSaveClipNow={handleSaveClipNow}
+        onScreenRecording={handleScreenRecording}
+        onPauseRecording={handlePauseRecording}
         onChangeMode={handleChangeMode}
         onOpenFolder={() => config?.clips_dir && handleReveal(config.clips_dir)}
         onRefreshClips={refreshClips}
@@ -410,7 +523,6 @@ export function App() {
           onThemeChange={theme.changePreference}
           config={config}
           audioWarnings={status?.audio_warnings}
-          busy={busyAction === 'settings'}
           onClose={() => setSettingsOpen(false)}
           onSave={handleSaveConfig}
         />
